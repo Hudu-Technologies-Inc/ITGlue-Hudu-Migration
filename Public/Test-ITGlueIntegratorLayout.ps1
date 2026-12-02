@@ -12,7 +12,8 @@ function Test-ITGlueIntegratorLayout {
         $Name -ilike '*autotask*' -or
         $Name -ilike "Microsoft Licenses*" -or
         $Name -ilike "Office Licenses*" -or
-        $Name -ilike "Microsoft 365 *" -or
-        $Name -ilike 'Entra ID: *'
+        $Name -ilike "Office 365*" -or
+        $Name -ilike "Microsoft 365*" -or
+        $Name -ilike 'Entra ID*'
     )
 }
