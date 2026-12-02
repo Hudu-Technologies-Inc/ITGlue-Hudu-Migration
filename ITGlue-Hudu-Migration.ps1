@@ -778,6 +778,7 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Configurations.json")
 
     $ConfigurationPrefix = $settings.ConPromptPrefix ?? $ConfigurationPrefix ?? ""
     $SplitConfigurations = [bool]($settings.SplitConfigurations ?? $false)
+    $ConfigurationTypeProperty = if ([bool]($settings.SplitConfigurationsByKind ?? $true)) { 'configuration-type-kind' } else { 'configuration-type-name' }
     $ConfigurationOption = if ($SplitConfigurations) { 2 } else { 1 }
     Write-Host "Using configuration import mode $ConfigurationOption from settings.SplitConfigurations=$SplitConfigurations." -ForegroundColor DarkGray
 
@@ -802,13 +803,14 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Configurations.json")
 
 
     } elseif ($ConfigurationOption -eq 2) {
-        $ITGConfigTypes = $ITGConfigurations.attributes."configuration-type-name" | Select-Object -unique
+        Write-Host "Splitting configurations by $ConfigurationTypeProperty." -ForegroundColor DarkGray
+        $ITGConfigTypes = $ITGConfigurations.attributes.$ConfigurationTypeProperty | Select-Object -unique
         $MatchedConfigurations = New-Object System.Collections.ArrayList
         foreach ($ConfigType in $ITGConfigTypes) {
 
             Write-Host "Processing $ConfigType"
 
-            $ParsedITGConfigs = @($ITGConfigurations | Where-Object { $_.attributes."configuration-type-name" -eq $ConfigType })
+            $ParsedITGConfigs = @($ITGConfigurations | Where-Object { $_.attributes.$ConfigurationTypeProperty -eq $ConfigType })
             if ($ParsedITGConfigs.Count -eq 0) {
                 Write-Host "Skipping configuration layout '$($ConfigurationPrefix)$($ConfigType)' because it has no configurations in scope." -ForegroundColor Yellow
                 continue

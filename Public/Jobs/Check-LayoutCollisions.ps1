@@ -47,6 +47,7 @@ if ($true -eq $ImportConfigurations -and -not ($ResumeFound -eq $true -and (Test
 
     $ConfigurationPrefix = $settings.ConPromptPrefix ?? $ConfigurationPrefix ?? ""
     $SplitConfigurations = [bool]($settings.SplitConfigurations ?? $false)
+    $ConfigurationTypeProperty = if ([bool]($settings.SplitConfigurationsByKind ?? $true)) { 'configuration-type-kind' } else { 'configuration-type-name' }
     $ConfigurationOption = if ($SplitConfigurations) { 2 } else { 1 }
 
     $previousMigrationName = $MigrationName
@@ -66,7 +67,7 @@ if ($true -eq $ImportConfigurations -and -not ($ResumeFound -eq $true -and (Test
             SourceId   = $null
         }
     } else {
-        $ITGConfigTypes = $PreflightITGConfigurations.attributes."configuration-type-name" |
+        $ITGConfigTypes = $PreflightITGConfigurations.attributes.$ConfigurationTypeProperty |
             Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
             Sort-Object -Unique
 
