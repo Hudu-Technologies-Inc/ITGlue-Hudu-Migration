@@ -804,17 +804,14 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Configurations.json")
 
     } elseif ($ConfigurationOption -eq 2) {
         Write-Host "Splitting configurations by $ConfigurationTypeProperty." -ForegroundColor DarkGray
-        $ITGConfigTypes = $ITGConfigurations.attributes.$ConfigurationTypeProperty | Select-Object -unique
+        $ITGConfigGroups = Get-ITGlueConfigurationGroups -Configurations $ITGConfigurations -ConfigurationTypeProperty $ConfigurationTypeProperty
         $MatchedConfigurations = New-Object System.Collections.ArrayList
-        foreach ($ConfigType in $ITGConfigTypes) {
+        foreach ($ConfigGroup in $ITGConfigGroups) {
+            $ConfigType = $ConfigGroup.Name
 
             Write-Host "Processing $ConfigType"
 
-            $ParsedITGConfigs = @($ITGConfigurations | Where-Object { $_.attributes.$ConfigurationTypeProperty -eq $ConfigType })
-            if ($ParsedITGConfigs.Count -eq 0) {
-                Write-Host "Skipping configuration layout '$($ConfigurationPrefix)$($ConfigType)' because it has no configurations in scope." -ForegroundColor Yellow
-                continue
-            }
+            $ParsedITGConfigs = @($ConfigGroup.Group)
 
             $ConfigMigrationName = "$($ConfigurationPrefix)$($ConfigType)"
             $ConfigImportAssetLayoutName = "$($ConfigurationPrefix)$($ConfigType)"

@@ -67,11 +67,10 @@ if ($true -eq $ImportConfigurations -and -not ($ResumeFound -eq $true -and (Test
             SourceId   = $null
         }
     } else {
-        $ITGConfigTypes = $PreflightITGConfigurations.attributes.$ConfigurationTypeProperty |
-            Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
-            Sort-Object -Unique
+        $ITGConfigGroups = Get-ITGlueConfigurationGroups -Configurations $PreflightITGConfigurations -ConfigurationTypeProperty $ConfigurationTypeProperty
 
-        foreach ($ConfigType in $ITGConfigTypes) {
+        foreach ($ConfigGroup in $ITGConfigGroups) {
+            $ConfigType = $ConfigGroup.Name
             [pscustomobject]@{
                 SourceType = "Configuration Type"
                 SourceName = $ConfigType
