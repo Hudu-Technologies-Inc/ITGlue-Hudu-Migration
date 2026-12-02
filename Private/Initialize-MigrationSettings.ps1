@@ -10,14 +10,16 @@ function Initialize-MigrationSettings {
             $Settings.PSObject.Properties.Remove($name)
         }
     }
-    if ($Settings -is [System.Collections.IDictionary]) {
-        if ($null -eq $Settings['IncludeITGlueID']) {
-            $Settings['IncludeITGlueID'] = $true
-        }
-    } else {
-        $property = $Settings.PSObject.Properties['IncludeITGlueID']
-        if ($null -eq $property -or $null -eq $property.Value) {
-            $Settings | Add-Member -MemberType NoteProperty -Name IncludeITGlueID -Value $true -Force
+    foreach ($name in @('IncludeITGlueID', 'SplitConfigurationsByKind')) {
+        if ($Settings -is [System.Collections.IDictionary]) {
+            if ($null -eq $Settings[$name]) {
+                $Settings[$name] = $true
+            }
+        } else {
+            $property = $Settings.PSObject.Properties[$name]
+            if ($null -eq $property -or $null -eq $property.Value) {
+                $Settings | Add-Member -MemberType NoteProperty -Name $name -Value $true -Force
+            }
         }
     }
     return $Settings

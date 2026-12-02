@@ -19,6 +19,7 @@ function Invoke-InitializationScenario {
         [ValidateSet('Full', 'Lite')][string]$Mode = 'Full',
         [ValidateSet('Environment', 'Saved', 'CustomSaved', 'Interactive', 'LoadedObject', 'LoadedDictionary')][string]$Source = 'Environment',
         [switch]$IncludeIDFalse,
+        [switch]$SplitByName,
         [switch]$ResumeFalse,
         [switch]$StaleSession,
         [switch]$FailModuleLoad,
@@ -91,6 +92,7 @@ function Invoke-InitializationScenario {
     if ($MissingRegion) { $fixture.Remove('ITGAPIEndpoint') }
     if ($MissingTenantUrl) { $fixture.Remove('ITGURL') }
     if ($IncludeIDFalse) { $fixture.IncludeITGlueID = $false }
+    if ($SplitByName) { $fixture.SplitConfigurationsByKind = $false }
     $settings = $null; $environmentSettings = $null
     $settingsPath = $null
     $selectedSettingsFile = ''
@@ -250,6 +252,8 @@ foreach ($path in @($errors_folder,$settings_folder,$logs_folder)) { $null=New-I
         Assert-Initialization ($FirstTimeLoad -eq 1) "$EntryPoint did not mark successful initialization."
         Assert-Initialization ($settings.IncludeITGlueID -eq (-not $IncludeIDFalse)) 'IncludeITGlueID default or explicit false was lost.'
         Assert-Initialization ($environmentSettings.IncludeITGlueID -eq $settings.IncludeITGlueID) 'Settings consumers received inconsistent defaults.'
+        Assert-Initialization ($settings.SplitConfigurationsByKind -eq (-not $SplitByName)) 'Configuration grouping default or explicit false was lost.'
+        Assert-Initialization ($environmentSettings.SplitConfigurationsByKind -eq $settings.SplitConfigurationsByKind) 'Configuration grouping was not persisted consistently.'
         Assert-Initialization (-not $settings.ContainsKey('ITGCustomDomains') -and -not $settings.ContainsKey('customBrandedDomain')) 'Retired domains survived settings normalization.'
         Assert-Initialization ($ResumePrevious -eq (-not $ResumeFalse)) 'Resume default or explicit false was lost.'
         Assert-Initialization ($ITGAPIEndpoint -eq $expectedAPIEndpoint) 'Endpoint was not normalized, corrected, or came from an old configuration.'
@@ -677,6 +681,9 @@ function Get-ParalellismSettingsInfo { param($MigrationParallelismLimit) return 
     }
     Invoke-InitializationScenario -Source Saved -IncludeIDFalse -ResumeFalse
     Invoke-InitializationScenario -Source Environment -IncludeIDFalse -ResumeFalse
+    Invoke-InitializationScenario -Source Environment -SplitByName
+    Invoke-InitializationScenario -Source Saved -SplitByName
+    Invoke-InitializationScenario -Mode Lite -Source Saved -SplitByName
     Invoke-InitializationScenario -Source Environment -StaleSession
     Invoke-InitializationScenario -Source CustomSaved
     Invoke-InitializationScenario -Source Environment -KeyPasteArtifacts

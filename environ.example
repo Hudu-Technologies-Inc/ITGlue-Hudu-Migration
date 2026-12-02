@@ -24,6 +24,8 @@ $settings = @{
 
     # Split configurations into individual asset layouts?
     SplitConfigurations     = $false
+    # When splitting, group by configuration type kind ($true) or type name ($false).
+    SplitConfigurationsByKind = $true
 }
 
 # Primary Secrets

@@ -202,6 +202,10 @@ You can [download newest powershell release here](https://github.com/powershell/
 > - By default, the lowest-level folders will be included in your articles migration. Previously, this was not the default behavior. To change this, you can set this variable to false `$IncludeIgnoredFirstArticleDirectory = $false` in your environment file
 > - Your internal docs, by default will go into your Global KB. This is usually how to do things in Hudu. However, if you want to migrate internal documents into your internal company instead, set this variable to true `PlaceInternalDocsInInternalCompany = $true` in your environment file (inside the settings hashtable).
 
+When `SplitConfigurations = $true` in the environment file's `$settings` hashtable, configurations are grouped into asset layouts by `configuration-type-kind` by default. Set `SplitConfigurationsByKind = $false` in that same hashtable to group by `configuration-type-name` instead. `SplitConfigurationsByKind` defaults to `$true` when omitted from environment files or saved settings, and has no effect when `SplitConfigurations = $false`.
+
+Missing, empty, or whitespace values for the selected grouping property go into an `Uncategorized` layout with the configuration prefix (for example, `ITG-Uncategorized`). Preflight checks this fallback layout for collisions before import, and the configurations remain included in the migration.
+
 Settings are saved to `settings\settings.json` inside the current run's debug folder. Saved settings include encrypted API keys, URLs, prefixes, and export paths. No settings file is automatically discovered in `%APPDATA%` or through old folder/path variables. To deliberately use a saved configuration as input for a new Full run, pass `-SettingsFile 'C:\path\settings.json'` to the main script; that input file is left unchanged.
 
 1. Download/Clone the _entire_ repo into a folder on your computer.

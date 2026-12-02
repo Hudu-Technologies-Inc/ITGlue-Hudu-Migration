@@ -591,6 +591,7 @@ function Confirm-ITGlueExportPasswordCsv {
 . $PSScriptRoot\Public\Invoke-FastFlexibleAssetFieldPreparation.ps1
 . $PSScriptRoot\Public\LayoutFields.ps1
 . $PSScriptRoot\Public\Get-HuduContactCommunicationFields.ps1
+. $PSScriptRoot\Public\Get-ITGlueConfigurationGroups.ps1
 . $PSScriptRoot\Public\Test-ITGlueIntegratorLayout.ps1
 . $PSScriptRoot\Public\Timed-Job.ps1
 . $PSScriptRoot\Public\Set-LabelTypeHelpers.ps1
