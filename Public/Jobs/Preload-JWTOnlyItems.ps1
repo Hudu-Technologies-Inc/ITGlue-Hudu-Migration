@@ -30,7 +30,7 @@ $MatchedChecklists = @(); $ITGlueRawChecklists = @(); $ITglueChecklists = [Syste
 $PageSize = 200
 $PageNum = 0
 while ($true) {
-        $ITGlueRawChecklists = $(Get-ITGlueCheckLists -JWTAuthToken $ITGlueJWT -page_size $PageSize -page_number $PageNum  -ITGBaseURI $ITGAPIEndpoint).data
+        $ITGlueRawChecklists = $(Get-ITGlueCheckLists -JWTAuthToken $ITGlueJWT -page_size $PageSize -page_number $PageNum -include user_resource_accesses,group_resource_accesses -ITGBaseURI $ITGAPIEndpoint).data
     foreach ($checklistEntry in $ITGlueRawChecklists) {
         $ITGChecklistItems=$null
         try {

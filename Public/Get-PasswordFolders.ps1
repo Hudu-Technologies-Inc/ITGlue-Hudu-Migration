@@ -1,3 +1,5 @@
+. "$PSScriptRoot\ITGlueAccessReport.ps1"
+
 function Get-ITGPasswordFolders {
     [CmdletBinding()]
     Param (
@@ -38,6 +40,7 @@ function Get-ITGPasswordFolders {
         $query = @(
             ('{0}={1}' -f [uri]::EscapeDataString('page[size]'), $PageSize)
             ('{0}={1}' -f [uri]::EscapeDataString('page[number]'), $PageNumber)
+            'include=user_resource_accesses,group_resource_accesses'
         ) -join '&'
 
         return "$BaseUri$ResourceUri`?$query"
@@ -50,7 +53,7 @@ function Get-ITGPasswordFolders {
         do {
             $uri = New-ITGPasswordFolderUri -BaseUri $ITGBaseuRI -ResourceUri $resource_uri -PageNumber $page -PageSize $PageSize
             $resp = Invoke-RestMethod -Method GET -Uri $uri -Headers $headers -ErrorAction Stop
-            $data = if ($resp -and $resp.data) { @($resp.data) } else { @() }
+            $data = @(Get-ITGlueAccessData -Response $resp)
             if ($data.Count -gt 0) { $folders += $data }
 
             if ($null -eq $totalPages -and $resp.meta -and $resp.meta.pagination) {
@@ -180,6 +183,7 @@ function Get-ITGPasswordFolders {
             resource_url      = $f.attributes.'resource-url'
             ParentFolderIds   = [long[]]$ancestors
             ChildFolderIds    = [long[]]$childIds
+            ITGObject         = $f
         }
     }
 

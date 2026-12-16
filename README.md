@@ -270,6 +270,16 @@ Offline preparation/recovery checks: `pwsh -NoProfile -File tests/ArticleContent
 
 # Advanced / Other Use Cases
 
+## ITGlue access restrictions report
+
+Wrap-up creates or updates the global Hudu article **ITGlue Access Restrictions Report**, alongside the public articles report. It lists restricted items, their explicit user/group allowlists, source and destination links, an index of items by user/group, user roles, group members, and group organization access. This reports ITGlue resource restrictions; it does not apply permissions in Hudu or describe sign-in conditional access policies.
+
+Access metadata is included in existing item list/show requests and retained in migration JSON and relation preloads. The only added ITGlue requests are paginated reads of `/users` and `/groups?include=users,organizations`. Their normalized results are cached in `ITGlueAccessDirectory.json` in the current run's migration logs; successful cached directories are reused on resume. The same folder contains `ITGlueAccessReport.html` and `ITGlueAccessReport.json`, including when Hudu article publication fails. Report artifacts contain item metadata and access identities, without password values, notes, or document bodies.
+
+Coverage follows the items retrieved for the migration: passwords, flexible assets, configurations, contacts, locations, documents, and optional password folders/checklists. Missing restriction flags and unavailable allowlists are reported explicitly, including older saved runs. Document folders are not currently fetched, document allowlists may be unavailable, and inherited permissions are not calculated. Administrators have global ITGlue access even when absent from item allowlists. Group organization membership and users' `all-organizations` flags provide context rather than a complete effective-access calculation. See the [ITGlue API documentation](https://api.itglue.com/developer/) for resource-access semantics.
+
+Flexible asset list pages retry transient ITGlue failures. A failed page stops collection before incomplete results can be cached. Embedded-password warnings identify the parent asset from its `parent-url`; the password's `resource-id` identifies the trait, not the asset. If an earlier run omitted a page, resuming its saved `AssetLayouts.json`/`Assets.json` will reuse that incomplete data. Start a fresh test from your restored Hudu snapshot to retrieve those assets again.
+
 ## 1. Scoped Migrations - 
 
 For scoped migrations, you can either set $ScopedMigration=2 in your environment file or elect for a scoped migration in the initialization questions. It's the final question before things kick off. 

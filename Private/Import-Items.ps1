@@ -343,6 +343,10 @@ function Import-ITGlueItems {
     Param(
         $ItemSelect
     )
+    # ITGlueAPIv2 catches HTTP failures and emits Write-Error. Letting that
+    # continue makes a failed later page look like the end of the collection.
+    # Do not return/cache any pages unless the complete import succeeds.
+    $ErrorActionPreference = 'Stop'
     $i = 1
     $ITGImports = do {
         $itgimport = & $ItemSelect

@@ -21,6 +21,8 @@
     This endpoint requires a JWT token, not an API key. Ensure the token is valid and not expired.
 #>
 
+. "$PSScriptRoot\ITGlueAccessReport.ps1"
+
 function Get-ITGlueCheckLists {
     [CmdletBinding(DefaultParameterSetName = 'index')]
     Param (
@@ -47,8 +49,8 @@ function Get-ITGlueCheckLists {
         [Nullable[int]]$page_size = $null,
 
         [Parameter(ParameterSetName = 'index')]
-        [ValidateSet('passwords', 'attachments', 'user_resource_accesses', 'group_resource_accesses')]
-        [String]$include = '',
+        [ValidateSet('passwords', 'attachments', 'checklist_tasks', 'user_resource_accesses', 'group_resource_accesses')]
+        [String[]]$include = @(),
 
         [Parameter(Mandatory = $true)]
         [String]$ITGBaseURI
@@ -85,7 +87,7 @@ function Get-ITGlueCheckLists {
     }
 
     if($include) {
-        $body += @{'include' = $include}
+        $body += @{'include' = $include -join ','}
     }
 
     try {
@@ -100,6 +102,7 @@ function Get-ITGlueCheckLists {
 
     $data = @{}
     $data = $rest_output
+    if ($data) { $null = @(Get-ITGlueAccessData -Response $data) }
     return $data
 }
 

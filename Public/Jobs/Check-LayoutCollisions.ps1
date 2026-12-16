@@ -53,7 +53,7 @@ if ($true -eq $ImportConfigurations -and -not ($ResumeFound -eq $true -and (Test
     $previousMigrationName = $MigrationName
     $MigrationName = "Configurations"
     try {
-        $PreflightConfigurationsSelect = { (Get-ITGlueConfigurations -page_size 1000 -page_number $i -include related_items).data }
+        $PreflightConfigurationsSelect = { Get-ITGlueAccessData -Response (Get-ITGlueConfigurations -page_size 1000 -page_number $i -include 'related_items,user_resource_accesses,group_resource_accesses') }
         $PreflightITGConfigurations = Import-ITGlueItems -ItemSelect $PreflightConfigurationsSelect
     } finally {
         $MigrationName = $previousMigrationName
