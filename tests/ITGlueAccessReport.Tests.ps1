@@ -21,7 +21,7 @@ function New-AccessFixture {
             }
             relationships=[pscustomobject]@{
                 'user-resource-accesses'=[pscustomobject]@{data=@([pscustomobject]@{type='resource-accesses';id='900'})}
-                'group-resource-accesses'=[pscustomobject]@{data=@([pscustomobject]@{type='resource-accesses';id='901'})}
+                'group-resource-accesses'=[pscustomobject]@{data=@([pscustomobject]@{type='group-resource-accesses';id='901'})}
                 'related-items'=[pscustomobject]@{data=@()}
             }
         }
@@ -47,6 +47,17 @@ $incomplete = New-AccessFixture
 $incomplete.included = @()
 $snapshot = Get-ITGlueAccessSnapshot -Item $incomplete.data
 Assert-AccessReport ($snapshot.Status -eq 'Partial' -and $snapshot.UnresolvedAccessCount -eq 2 -and $snapshot.Users.Count -eq 0) 'Unresolved access pointers were presented as users or a complete allowlist.'
+Assert-AccessReport ($snapshot.UnresolvedUserAccessCount -eq 1 -and $snapshot.UnresolvedGroupAccessCount -eq 1) 'Unresolved access counts were not tracked separately for users and groups.'
+$aliases = New-AccessFixture
+$aliases.data.relationships.'user-resource-accesses'.data[0].type = 'user_resource_accesses'
+$aliases.included[0].attributes | Add-Member -NotePropertyName name -NotePropertyValue 'Included user name'
+$aliasedSnapshot = Get-ITGlueAccessSnapshot -Item $aliases.data -Included $aliases.included
+Assert-AccessReport ($aliasedSnapshot.Status -eq 'Complete' -and $aliasedSnapshot.Users[0].Name -eq 'Included user name' -and $aliasedSnapshot.Groups[0].Id -eq '8') 'Relationship type aliases or names in included access records were lost.'
+$aliases.included[1].attributes.'accessor-type' = 'User'
+$mismatch = Get-ITGlueAccessSnapshot -Item $aliases.data -Included $aliases.included
+Assert-AccessReport ($mismatch.Status -eq 'Partial' -and $mismatch.Groups.Count -eq 0 -and $mismatch.UnresolvedGroupAccessCount -eq 1 -and $mismatch.UnresolvedUserAccessCount -eq 0) 'An included accessor from the wrong principal type was accepted.'
+$nullPointer = [pscustomobject]@{attributes=@{restricted=$true};relationships=@{'user-resource-accesses'=@{data=@()};'group-resource-accesses'=@{data=@($null)}}}
+Assert-AccessReport ((Get-ITGlueAccessSnapshot $nullPointer).UnresolvedGroupAccessCount -eq 1) 'A null access pointer was presented as an explicitly empty allowlist.'
 Assert-AccessReport (@(Get-ITGlueAccessData -Response ([pscustomobject]@{data=@();included=@()})).Count -eq 0) 'An empty page produced a phantom item.'
 Assert-AccessReport ((New-ITGlueAccessReportLink -Url 'javascript:alert(1)' -Label ITGlue) -eq 'Not available') 'An unsafe URL was allowed in the report.'
 Assert-AccessReport ((New-ITGlueAccessReportLink -Url '/a?x=1&y=2' -Label '<Hudu>' -BaseUrl 'https://hudu.fixture.test') -like '*https://hudu.fixture.test/a?x=1&amp;y=2*&lt;Hudu&gt;*') 'Relative URLs or labels were not encoded.'
@@ -148,6 +159,40 @@ try {
     $failHudu = $true
     . "$repoRoot/Public/Jobs/Write-ITGlueAccessReport.ps1" @jobArgs -WarningVariable reportWarnings -WarningAction SilentlyContinue 6>$null
     Assert-AccessReport (@($reportWarnings).Count -gt 0 -and (Test-Path -LiteralPath (Join-Path $testRoot 'ITGlueAccessReport.html'))) 'Hudu failure prevented saving the local report or lacked a warning.'
+
+    & {
+        $reviewPath = Join-Path $testRoot 'review'
+        $embeddedFixture = New-AccessFixture -Id 55
+        $embeddedItem = Get-ITGlueAccessData -Response $embeddedFixture
+        $MatchedPasswords = @([pscustomobject]@{ITGID='55';Name='Embedded field';ITGObject=$embeddedItem;HuduObject='';HuduID=''})
+        $MatchedAssets = @([pscustomobject]@{ITGID='66';HuduID=102;Name='Parent asset';ITGObject=@{id='66';attributes=@{'organization-id'=3;name='Parent asset'}};HuduObject=@{id=102;url='/assets/102'}})
+        $MatchedAssetPasswords = @([pscustomobject]@{ITGID='55';HuduID=102;Imported='Into Asset'})
+        $MatchedArticles = @(); $FreshPasswords = @()
+        $writesBefore = $writes.Count; $requestsBefore = $requests.Count
+        . "$repoRoot/Public/Jobs/Write-ITGlueAccessReport.ps1" @jobArgs -ReportOutputPath $reviewPath -LocalOnly 6>$null
+        $embeddedReport = Get-Content -LiteralPath (Join-Path $reviewPath 'ITGlueAccessReport.json') -Raw | ConvertFrom-Json -Depth 30
+        $embeddedRow = $embeddedReport.Items | Where-Object ItemType -eq Passwords
+        Assert-AccessReport ($embeddedRow.HuduID -eq '102' -and $embeddedRow.HuduUrl -eq '/assets/102' -and $embeddedRow.HuduTargetType -eq 'Asset password field') 'A successfully migrated embedded password was not linked to its Hudu parent asset.'
+        Assert-AccessReport ($writes.Count -eq $writesBefore -and $requests.Count -eq $requestsBefore -and (Get-Content -LiteralPath (Join-Path $reviewPath 'ITGlueAccessReport.html') -Raw) -match 'Hudu asset \(password field\)') 'Local report regeneration published content, refetched directories, or hid the embedded destination.'
+        $MatchedAssetPasswords[0].Imported = 'Skipped'
+        . "$repoRoot/Public/Jobs/Write-ITGlueAccessReport.ps1" @jobArgs -ReportOutputPath $reviewPath -LocalOnly 6>$null
+        $skipped = Get-Content -LiteralPath (Join-Path $reviewPath 'ITGlueAccessReport.json') -Raw | ConvertFrom-Json -Depth 30
+        Assert-AccessReport (-not ($skipped.Items | Where-Object ItemType -eq Passwords).HuduUrl) 'A skipped embedded password was shown as migrated.'
+        $MatchedAssetPasswords[0].Imported = 'Into Asset'
+        $MatchedAssets[0].ITGObject.attributes['organization-id'] = 999
+        . "$repoRoot/Public/Jobs/Write-ITGlueAccessReport.ps1" @jobArgs -ReportOutputPath $reviewPath -LocalOnly 6>$null
+        $wrongOrg = Get-Content -LiteralPath (Join-Path $reviewPath 'ITGlueAccessReport.json') -Raw | ConvertFrom-Json -Depth 30
+        Assert-AccessReport (-not ($wrongOrg.Items | Where-Object ItemType -eq Passwords).HuduUrl) 'An embedded password was linked across organizations.'
+        $MatchedAssets[0].ITGObject.attributes['organization-id'] = 3
+        ConvertTo-Json -InputObject $MatchedPasswords -Depth 30 | Set-Content -LiteralPath (Join-Path $testRoot 'Passwords.json')
+        ConvertTo-Json -InputObject $MatchedAssets -Depth 30 | Set-Content -LiteralPath (Join-Path $testRoot 'Assets.json')
+        ConvertTo-Json -InputObject $MatchedAssetPasswords -Depth 30 | Set-Content -LiteralPath (Join-Path $testRoot 'AssetPasswords.json')
+        $MatchedPasswords=$null; $MatchedAssets=$null; $MatchedAssetPasswords=$null
+        . "$repoRoot/Public/Jobs/Write-ITGlueAccessReport.ps1" @jobArgs -ReportOutputPath $reviewPath -LocalOnly 6>$null
+        $savedReport = Get-Content -LiteralPath (Join-Path $reviewPath 'ITGlueAccessReport.json') -Raw | ConvertFrom-Json -Depth 30
+        Assert-AccessReport ($savedReport.Items.Count -eq 2 -and ($savedReport.Items | Where-Object ItemType -eq Passwords).HuduID -eq '102' -and $writes.Count -eq $writesBefore) 'A standalone local report did not reuse saved mappings.'
+        Assert-AccessReport ((Get-Content -LiteralPath (Join-Path $reviewPath 'ITGlueAccessReport.json') -Raw) -notmatch 'DO-NOT-REPORT|fake-key') 'Saved migration item contents leaked into the regenerated report.'
+    }
 
     $partialPath = Join-Path $testRoot 'partial'
     $null = New-Item -Path $partialPath -ItemType Directory

@@ -24,6 +24,15 @@ function ConvertTo-ITGlueAccessBoolean {
     }
 }
 
+function Get-ITGlueAccessResourceKey {
+    param($Resource)
+    $type = ([string](Get-ITGlueAccessProperty $Resource 'type')).Replace('_', '-').ToLowerInvariant()
+    # ITGlue labels group relationship pointers differently from the included
+    # resource. They still identify the same access record, not the group itself.
+    if ($type -in 'user-resource-accesses', 'group-resource-accesses') { $type = 'resource-accesses' }
+    return "$type/$(Get-ITGlueAccessProperty $Resource 'id')"
+}
+
 function Get-ITGlueAccessSnapshot {
     param($Item, [object[]]$Included = @(), [hashtable]$IncludedLookup)
     $saved = Get-ITGlueAccessProperty $Item 'ITGlueAccess'
@@ -33,13 +42,13 @@ function Get-ITGlueAccessSnapshot {
     if ($null -eq $IncludedLookup) {
         $IncludedLookup = @{}
         foreach ($resource in $Included) {
-            $IncludedLookup["$(Get-ITGlueAccessProperty $resource 'type')/$(Get-ITGlueAccessProperty $resource 'id')"] = $resource
+            $IncludedLookup[(Get-ITGlueAccessResourceKey $resource)] = $resource
         }
     }
     $result = [ordered]@{
         Restricted = ConvertTo-ITGlueAccessBoolean (Get-ITGlueAccessProperty $attributes 'restricted')
         Users = @(); Groups = @(); UserListAvailable = $false; GroupListAvailable = $false
-        UnresolvedAccessCount = 0; Status = 'Unavailable'
+        UnresolvedAccessCount = 0; UnresolvedUserAccessCount = 0; UnresolvedGroupAccessCount = 0; Status = 'Unavailable'
     }
     foreach ($kind in 'user', 'group') {
         $relationship = Get-ITGlueAccessProperty $relationships "$kind-resource-accesses"
@@ -48,10 +57,22 @@ function Get-ITGlueAccessSnapshot {
         $available = $null -ne $entries
         $principals = @(
             foreach ($pointer in @($entries)) {
-                if ($null -eq $pointer) { continue }
-                $resourceKey = "$(Get-ITGlueAccessProperty $pointer 'type')/$(Get-ITGlueAccessProperty $pointer 'id')"
+                if ($null -eq $pointer) {
+                    if ($available) {
+                        $result.UnresolvedAccessCount++
+                        $result["Unresolved$($kind)AccessCount"]++
+                    }
+                    continue
+                }
+                $resourceKey = Get-ITGlueAccessResourceKey $pointer
                 $resource = if ($IncludedLookup.ContainsKey($resourceKey)) { $IncludedLookup[$resourceKey] } else { $pointer }
                 $accessAttributes = Get-ITGlueAccessProperty $resource 'attributes'
+                $accessorType = [string](Get-ITGlueAccessProperty $accessAttributes 'accessor-type')
+                if ($accessorType -and $accessorType -ine $kind) {
+                    $result.UnresolvedAccessCount++
+                    $result["Unresolved$($kind)AccessCount"]++
+                    continue
+                }
                 $id = Get-ITGlueAccessProperty $accessAttributes 'accessor-id'
                 if (-not $id) { $id = Get-ITGlueAccessProperty $accessAttributes "$kind-id" }
                 if (-not $id) {
@@ -65,11 +86,12 @@ function Get-ITGlueAccessSnapshot {
                 if (-not $id) {
                     # Resource-access record IDs are NOT user/group IDs.
                     $result.UnresolvedAccessCount++
+                    $result["Unresolved$($kind)AccessCount"]++
                     continue
                 }
                 $name = Get-ITGlueAccessProperty $accessAttributes "$kind-name"
                 if (-not $name) { $name = Get-ITGlueAccessProperty $accessAttributes 'accessor-name' }
-                if (-not $name -and $isPrincipal) { $name = Get-ITGlueAccessProperty $accessAttributes 'name' }
+                if (-not $name -and ($isPrincipal -or $accessorType -ieq $kind)) { $name = Get-ITGlueAccessProperty $accessAttributes 'name' }
                 [pscustomobject]@{ Id = [string]$id; Name = [string]$name }
             }
         )
@@ -91,7 +113,7 @@ function Get-ITGlueAccessData {
     $included = Get-ITGlueAccessProperty $Response 'included'
     foreach ($resource in @($included)) {
         if ($null -ne $resource) {
-            $lookup["$(Get-ITGlueAccessProperty $resource 'type')/$(Get-ITGlueAccessProperty $resource 'id')"] = $resource
+            $lookup[(Get-ITGlueAccessResourceKey $resource)] = $resource
         }
     }
     foreach ($item in @($data)) {
@@ -244,11 +266,14 @@ function New-ITGlueAccessReportHtml {
         foreach ($row in $restricted) {
             $userLabels = @($row.Users | ForEach-Object { ConvertTo-ITGlueAccessHtml (Get-ITGlueAccessPrincipalLabel -Principal $_ -Kind User -Lookup $users) })
             $groupLabels = @($row.Groups | ForEach-Object { ConvertTo-ITGlueAccessHtml (Get-ITGlueAccessPrincipalLabel -Principal $_ -Kind Group -Lookup $groups) })
-            $userText = if (-not $row.UserListAvailable) { 'Unavailable' } elseif ($userLabels.Count -gt 0) { $userLabels -join '<br>' } elseif ($row.UnresolvedAccessCount -gt 0) { 'Unavailable (unresolved access records)' } else { 'No explicit user entries' }
-            $groupText = if (-not $row.GroupListAvailable) { 'Unavailable' } elseif ($groupLabels.Count -gt 0) { $groupLabels -join '<br>' } elseif ($row.UnresolvedAccessCount -gt 0) { 'Unavailable (unresolved access records)' } else { 'No explicit group entries' }
+            $unresolvedUsers = (Get-ITGlueAccessProperty $row 'UnresolvedUserAccessCount') ?? $row.UnresolvedAccessCount
+            $unresolvedGroups = (Get-ITGlueAccessProperty $row 'UnresolvedGroupAccessCount') ?? $row.UnresolvedAccessCount
+            $userText = if (-not $row.UserListAvailable) { 'Unavailable' } elseif ($userLabels.Count -gt 0) { $userLabels -join '<br>' } elseif ($unresolvedUsers -gt 0) { 'Unavailable (unresolved access records)' } else { 'No explicit user entries' }
+            $groupText = if (-not $row.GroupListAvailable) { 'Unavailable' } elseif ($groupLabels.Count -gt 0) { $groupLabels -join '<br>' } elseif ($unresolvedGroups -gt 0) { 'Unavailable (unresolved access records)' } else { 'No explicit group entries' }
             $status = $row.AccessStatus
             if ($row.UnresolvedAccessCount -gt 0) { $status += "; $($row.UnresolvedAccessCount) unresolved access record(s)" }
-            $huduLink = New-ITGlueAccessReportLink -Url $row.HuduUrl -Label Hudu -BaseUrl $HuduBaseUrl
+            $huduLabel = if ((Get-ITGlueAccessProperty $row 'HuduTargetType') -eq 'Asset password field') { 'Hudu asset (password field)' } else { 'Hudu' }
+            $huduLink = New-ITGlueAccessReportLink -Url $row.HuduUrl -Label $huduLabel -BaseUrl $HuduBaseUrl
             $itgLink = New-ITGlueAccessReportLink -Url $row.ITGlueUrl -Label ITGlue
             [void]$html.AppendLine("<tr><td>$(ConvertTo-ITGlueAccessHtml $row.CompanyName)</td><td>$(ConvertTo-ITGlueAccessHtml $row.ItemType)</td><td>$(ConvertTo-ITGlueAccessHtml $row.ItemName) (ID $(ConvertTo-ITGlueAccessHtml $row.ITGlueID))</td><td>$userText</td><td>$groupText</td><td>$(ConvertTo-ITGlueAccessHtml $status)</td><td>$huduLink | $itgLink</td></tr>")
         }

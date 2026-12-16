@@ -4,7 +4,9 @@ param(
     [string]$ApiEndpoint,
     [string]$ApiKey,
     [string]$HuduBaseUrl,
-    [string]$ITGlueBaseUrl
+    [string]$ITGlueBaseUrl,
+    [string]$ReportOutputPath,
+    [switch]$LocalOnly
 )
 
 . "$PSScriptRoot\..\ITGlueAccessReport.ps1"
@@ -13,23 +15,38 @@ $accessReportTitle = 'ITGlue Access Restrictions Report'
 $accessReportIssues = [System.Collections.Generic.List[string]]::new()
 $accessReportSources = [System.Collections.Generic.List[object]]::new()
 $accessReportCompanyMap = @{}
+$accessReportMatchesByType = @{}
+$accessReportOutputPath = if ($ReportOutputPath) { $ReportOutputPath } else { $MigrationLogsPath }
+if (-not (Test-Path -LiteralPath $accessReportOutputPath -PathType Container)) {
+    $null = New-Item -Path $accessReportOutputPath -ItemType Directory -Force
+}
 $accessReportCompanies = Get-Variable -Name MatchedCompanies -ValueOnly -ErrorAction Ignore
+if ($null -eq $accessReportCompanies -and (Test-Path -LiteralPath (Join-Path $MigrationLogsPath 'Companies.json'))) {
+    try { $accessReportCompanies = Get-Content -LiteralPath (Join-Path $MigrationLogsPath 'Companies.json') -Raw | ConvertFrom-Json -Depth 100 }
+    catch { $accessReportIssues.Add('Could not read saved company mappings.') }
+}
 foreach ($company in $accessReportCompanies) { $accessReportCompanyMap[[string](Get-ITGlueAccessProperty $company 'ITGID')] = $company }
 
 # Prefer the responses already retrieved for relations; read their saved envelopes
 # when this job is rerun in a session without the in-memory Fresh* variables.
 $accessReportTypes = @(
-    @{ Type='Passwords'; Matched='MatchedPasswords'; Fresh='FreshPasswords'; Cache='Passwords' }
-    @{ Type='Flexible assets'; Matched='MatchedAssets'; Fresh='FreshITGAssets'; Cache='Assets' }
-    @{ Type='Configurations'; Matched='MatchedConfigurations'; Fresh='FreshConfigurations'; Cache='Configs' }
-    @{ Type='Contacts'; Matched='MatchedContacts'; Fresh='FreshContacts'; Cache='Contacts' }
-    @{ Type='Locations'; Matched='MatchedLocations'; Fresh='FreshLocations'; Cache='Locations' }
-    @{ Type='Documents'; Matched='MatchedArticles'; Fresh='FreshDocuments'; Cache='Articles' }
-    @{ Type='Password folders'; Matched='MatchedPasswordFolders' }
-    @{ Type='Checklists'; Matched='MatchedChecklists' }
+    @{ Type='Passwords'; Matched='MatchedPasswords'; Fresh='FreshPasswords'; Cache='Passwords'; File='Passwords.json' }
+    @{ Type='Flexible assets'; Matched='MatchedAssets'; Fresh='FreshITGAssets'; Cache='Assets'; File='Assets.json' }
+    @{ Type='Configurations'; Matched='MatchedConfigurations'; Fresh='FreshConfigurations'; Cache='Configs'; File='Configurations.json' }
+    @{ Type='Contacts'; Matched='MatchedContacts'; Fresh='FreshContacts'; Cache='Contacts'; File='Contacts.json' }
+    @{ Type='Locations'; Matched='MatchedLocations'; Fresh='FreshLocations'; Cache='Locations'; File='Locations.json' }
+    @{ Type='Documents'; Matched='MatchedArticles'; Fresh='FreshDocuments'; Cache='Articles'; File='Articles.json' }
+    @{ Type='Password folders'; Matched='MatchedPasswordFolders'; File='created-passwordfolders.json' }
+    @{ Type='Checklists'; Matched='MatchedChecklists'; File='Checklists.json' }
 )
 foreach ($type in $accessReportTypes) {
     $matches = Get-Variable -Name $type.Matched -ValueOnly -ErrorAction Ignore
+    $matchesPath = Join-Path $MigrationLogsPath $type.File
+    if ($null -eq $matches -and (Test-Path -LiteralPath $matchesPath -PathType Leaf)) {
+        try { $matches = Get-Content -LiteralPath $matchesPath -Raw | ConvertFrom-Json -Depth 100 }
+        catch { $accessReportIssues.Add("Could not read saved $($type.Type) migration items.") }
+    }
+    $accessReportMatchesByType[$type.Type] = @($matches)
     $responses = @{}
     if ($type.ContainsKey('Fresh')) {
         $fresh = Get-Variable -Name $type.Fresh -ValueOnly -ErrorAction Ignore
@@ -73,6 +90,25 @@ if ($accessReportFolders -is [System.Collections.IDictionary]) {
     }
 }
 
+$accessReportEmbeddedPasswords = Get-Variable -Name MatchedAssetPasswords -ValueOnly -ErrorAction Ignore
+$embeddedPasswordsPath = Join-Path $MigrationLogsPath 'AssetPasswords.json'
+if ($null -eq $accessReportEmbeddedPasswords -and (Test-Path -LiteralPath $embeddedPasswordsPath -PathType Leaf)) {
+    try { $accessReportEmbeddedPasswords = Get-Content -LiteralPath $embeddedPasswordsPath -Raw | ConvertFrom-Json -Depth 100 }
+    catch { $accessReportIssues.Add('Could not read saved embedded password mappings.') }
+}
+$accessReportEmbeddedMap = @{}
+foreach ($embedded in $accessReportEmbeddedPasswords) {
+    $embeddedHuduId = Get-ITGlueAccessProperty $embedded 'HuduID'
+    if ((Get-ITGlueAccessProperty $embedded 'Imported') -eq 'Into Asset' -and $embeddedHuduId) {
+        $accessReportEmbeddedMap[[string](Get-ITGlueAccessProperty $embedded 'ITGID')] = [string]$embeddedHuduId
+    }
+}
+$accessReportHuduAssetMap = @{}
+foreach ($asset in $accessReportMatchesByType['Flexible assets']) {
+    $assetHuduId = (Get-ITGlueAccessProperty $asset 'HuduID') ?? (Get-ITGlueAccessProperty (Get-ITGlueAccessProperty $asset 'HuduObject') 'id')
+    if ($asset -and $assetHuduId) { $accessReportHuduAssetMap[[string]$assetHuduId] = $asset }
+}
+
 $accessReportSeen = @{}
 $accessReportRows = @(
     foreach ($entry in $accessReportSources) {
@@ -102,6 +138,15 @@ $accessReportRows = @(
         foreach ($property in 'HuduPasswordFolder', 'HuduProcedureRun', 'HuduProcedure') {
             if (-not $hudu) { $hudu = Get-ITGlueAccessProperty $entry.Match $property }
         }
+        $huduTargetType = $entry.Type
+        if ($entry.Type -eq 'Passwords' -and -not $hudu -and $accessReportEmbeddedMap.ContainsKey($entry.Id)) {
+            $parent = $accessReportHuduAssetMap[$accessReportEmbeddedMap[$entry.Id]]
+            $parentOrg = Get-ITGlueAccessProperty (Get-ITGlueAccessProperty (Get-ITGlueAccessProperty $parent 'ITGObject') 'attributes') 'organization-id'
+            if ($parent -and [string]$parentOrg -eq $orgId) {
+                $hudu = Get-ITGlueAccessProperty $parent 'HuduObject'
+                $huduTargetType = 'Asset password field'
+            }
+        }
         $itgUrl = [string](Get-ITGlueAccessProperty $attributes 'resource-url')
         $locator = [string](Get-ITGlueAccessProperty $entry.Match 'ITGLocator')
         if (-not $itgUrl -and $locator -and $ITGlueBaseUrl) { $itgUrl = "$($ITGlueBaseUrl.TrimEnd('/'))/$($locator.TrimStart('/'))" }
@@ -110,7 +155,9 @@ $accessReportRows = @(
             Restricted=$restricted; Users=@($snapshot.Users); Groups=@($snapshot.Groups)
             UserListAvailable=$snapshot.UserListAvailable; GroupListAvailable=$snapshot.GroupListAvailable
             AccessStatus=$snapshot.Status; UnresolvedAccessCount=$snapshot.UnresolvedAccessCount
-            HuduID=[string](Get-ITGlueAccessProperty $hudu 'id'); HuduUrl=[string](Get-ITGlueAccessProperty $hudu 'url'); ITGlueUrl=$itgUrl
+            UnresolvedUserAccessCount=(Get-ITGlueAccessProperty $snapshot 'UnresolvedUserAccessCount') ?? $snapshot.UnresolvedAccessCount
+            UnresolvedGroupAccessCount=(Get-ITGlueAccessProperty $snapshot 'UnresolvedGroupAccessCount') ?? $snapshot.UnresolvedAccessCount
+            HuduID=[string](Get-ITGlueAccessProperty $hudu 'id'); HuduUrl=[string](Get-ITGlueAccessProperty $hudu 'url'); ITGlueUrl=$itgUrl; HuduTargetType=$huduTargetType
         }
     }
 ) | Sort-Object CompanyName, ItemType, ItemName, ITGlueID
@@ -122,8 +169,13 @@ $accessReport = [pscustomobject]@{
     Items=$accessReportRows; Directory=$accessReportDirectory; Issues=@($accessReportIssues.ToArray())
 }
 $accessReportHtml = New-ITGlueAccessReportHtml -Rows $accessReportRows -Directory $accessReportDirectory -Issues $accessReport.Issues -HuduBaseUrl $HuduBaseUrl
-ConvertTo-Json -InputObject $accessReport -Depth 30 | Out-File -LiteralPath (Join-Path $MigrationLogsPath 'ITGlueAccessReport.json') -Encoding utf8
-$accessReportHtml | Out-File -LiteralPath (Join-Path $MigrationLogsPath 'ITGlueAccessReport.html') -Encoding utf8
+ConvertTo-Json -InputObject $accessReport -Depth 30 | Out-File -LiteralPath (Join-Path $accessReportOutputPath 'ITGlueAccessReport.json') -Encoding utf8
+$accessReportHtml | Out-File -LiteralPath (Join-Path $accessReportOutputPath 'ITGlueAccessReport.html') -Encoding utf8
+
+if ($LocalOnly) {
+    Write-Host "Saved local ITGlue access report to $accessReportOutputPath" -ForegroundColor Cyan
+    return
+}
 
 try {
     $existing = @(Get-HuduArticles -Name $accessReportTitle -ErrorAction Stop | ForEach-Object {
