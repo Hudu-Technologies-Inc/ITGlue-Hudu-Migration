@@ -2162,7 +2162,7 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Passwords.json")) {
             $fieldPassword.ITGObject
         }
     })
-    $ITGPasswords = @($ITGPasswords) + $AdditionalFieldPasswords
+    $ITGPasswords = @($ITGPasswords | Where-Object { $null -ne $_ }) + $AdditionalFieldPasswords
 
     foreach ($row in $ITGPasswords) {
         $passwordId = [string]$row.id
