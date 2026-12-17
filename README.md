@@ -282,6 +282,10 @@ Coverage follows the items retrieved for the migration: passwords, flexible asse
 
 Flexible asset list pages retry transient ITGlue failures. A failed page stops collection before incomplete results can be cached. Embedded-password warnings identify the parent asset from its `parent-url`; the password's `resource-id` identifies the trait, not the asset. If an earlier run omitted a page, resuming its saved `AssetLayouts.json`/`Assets.json` will reuse that incomplete data. Start a fresh test from your restored Hudu snapshot to retrieve those assets again.
 
+Embedded password fields are checked for TOTP across all assets in migration scope before Hudu layout fields are created. If any asset has `otp-enabled` or a nonempty `otp_secret` in a field, that field is omitted from the Hudu layout. Every password using that field across the layout, including passwords without TOTP, is created as a standalone Hudu password attached to its own parent asset using `passwordable_type=Asset` and `passwordable_id`. Other password fields continue to use Hudu password fields. If password metadata cannot be retrieved, the affected field is also omitted and its passwords migrate as standalone passwords. The saved source field mapping retains this routing decision for asset preparation and resume.
+
+Keep a current `passwords.csv` export for OTP seeds. The ITGlue password API tested on December 17, 2026 returned `otp-enabled: true` but omitted `otp_secret`, including with `show_password=true`. The migration preserves API seeds if supplied and otherwise uses CSV seeds. Missing or invalid seeds produce a manual action linked to the created Hudu password. Start a fresh migration from your restored Hudu snapshot to apply this routing to fields from an earlier migration; resuming saved asset results does not clear an existing password field.
+
 ## 1. Scoped Migrations - 
 
 For scoped migrations, you can either set $ScopedMigration=2 in your environment file or elect for a scoped migration in the initialization questions. It's the final question before things kick off. 

@@ -1,4 +1,5 @@
 if (-not (Get-Command ConvertTo-HuduNumber -ErrorAction SilentlyContinue)) { . "$PSScriptRoot/ConvertTo-HuduNumber.ps1" }
+if (-not (Get-Command Get-ITGlueEmbeddedPasswordFieldPlan -ErrorAction SilentlyContinue)) { . "$PSScriptRoot/Get-ITGluePasswordMigrationData.ps1" }
 
 function Start-FlexibleAssetContents {
 param($UpdateAsset)
@@ -128,8 +129,28 @@ param($UpdateAsset)
                         }
 
                         'Password' {
-                            $ITGPassword      = (Get-ITGluePasswordsWithRetry -id $ITGValues -include related_items).data
-                            $ITGPasswordValue = ($ITGPasswordsRaw | Where-Object { $_.id -eq $ITGPassword.id }).password
+                            $passwordExportMap = @{}
+                            foreach ($passwordRow in $ITGPasswordsRaw) { $passwordExportMap[[string]$passwordRow.id] = $passwordRow }
+                            $passwordPlan = Get-ITGlueEmbeddedPasswordFieldPlan -Value $ITGValues -Asset $UpdateAsset -FieldName $field.FieldName -PasswordExportMap $passwordExportMap -ForceStandalone:((Get-ITGluePasswordProperty $field 'PasswordDestination') -eq 'Standalone password')
+                            foreach ($message in $passwordPlan.Messages) { Write-Host $message }
+                            if ($passwordPlan.UseStandalonePasswords) {
+                                foreach ($password in $passwordPlan.Passwords) {
+                                    $null = $MatchedAssetPasswords.Add([pscustomobject]@{
+                                        Name = $password.attributes.name
+                                        ITGID = $password.id
+                                        HuduID = ''
+                                        ParentHuduID = $UpdateAsset.HuduID
+                                        Destination = 'Standalone password'
+                                        Matched = $false
+                                        ITGObject = $password
+                                        Imported = 'Pending standalone'
+                                    })
+                                }
+                                continue
+                            }
+                            $ITGPassword = $passwordPlan.Passwords | Select-Object -First 1
+                            $ITGPasswordValue = Get-ITGluePasswordProperty (Get-ITGluePasswordProperty $ITGPassword 'attributes') 'password'
+                            $MigratedPasswordStatus = 'Skipped'
                             try {
                                 if ($ITGPasswordValue) {
                                     $NewPasswordObject = [pscustomobject]@{
@@ -331,8 +352,28 @@ param($UpdateAsset)
                         }
 
                         'Password' {
-                            $ITGPassword      = (Get-ITGluePasswordsWithRetry -id $ITGValues -include related_items).data
-                            $ITGPasswordValue = ($ITGPasswordsRaw | Where-Object { $_.id -eq $ITGPassword.id }).password
+                            $passwordExportMap = @{}
+                            foreach ($passwordRow in $ITGPasswordsRaw) { $passwordExportMap[[string]$passwordRow.id] = $passwordRow }
+                            $passwordPlan = Get-ITGlueEmbeddedPasswordFieldPlan -Value $ITGValues -Asset $UpdateAsset -FieldName $field.FieldName -PasswordExportMap $passwordExportMap -ForceStandalone:((Get-ITGluePasswordProperty $field 'PasswordDestination') -eq 'Standalone password')
+                            foreach ($message in $passwordPlan.Messages) { Write-Host $message }
+                            if ($passwordPlan.UseStandalonePasswords) {
+                                foreach ($password in $passwordPlan.Passwords) {
+                                    $null = $MatchedAssetPasswords.Add([pscustomobject]@{
+                                        Name = $password.attributes.name
+                                        ITGID = $password.id
+                                        HuduID = ''
+                                        ParentHuduID = $UpdateAsset.HuduID
+                                        Destination = 'Standalone password'
+                                        Matched = $false
+                                        ITGObject = $password
+                                        Imported = 'Pending standalone'
+                                    })
+                                }
+                                continue
+                            }
+                            $ITGPassword = $passwordPlan.Passwords | Select-Object -First 1
+                            $ITGPasswordValue = Get-ITGluePasswordProperty (Get-ITGluePasswordProperty $ITGPassword 'attributes') 'password'
+                            $MigratedPasswordStatus = 'Skipped'
                             try {
                                 if ($ITGPasswordValue) {
                                     $NewPasswordObject = [pscustomobject]@{
