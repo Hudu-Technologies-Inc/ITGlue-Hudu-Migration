@@ -2140,6 +2140,16 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Passwords.json")) {
     foreach ($fieldPassword in $MatchedAssetPasswords) {
         $EmbeddedPasswordSourceMap[[string]$fieldPassword.ITGID] = $fieldPassword.ITGObject
     }
+    # These passwords were source asset field values. Keep them under the asset
+    # import setting when Hudu requires storing them as standalone passwords.
+    $AssetPasswordImportIds = @{}
+    if ($ImportFlexibleAssets -eq $true) {
+        foreach ($fieldPassword in $MatchedAssetPasswords) {
+            if ((Get-ITGluePasswordProperty $fieldPassword 'Destination') -eq 'Standalone password') {
+                $AssetPasswordImportIds[[string]$fieldPassword.ITGID] = $true
+            }
+        }
+    }
     # An embedded password retrieved by ID may be absent from the list response.
     # Keep every password routed out of an omitted layout field in the import.
     $ListedPasswordIds = @{}
@@ -2159,8 +2169,14 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Passwords.json")) {
         if ($EmbeddedPasswordSourceMap.ContainsKey($passwordId)) {
             $row = Merge-ITGluePasswordExportValues -Password $row -ExportRow $EmbeddedPasswordSourceMap[$passwordId].attributes
         }
-        if ($IdOrganizationMap.ContainsKey($passwordId) -or $EmbeddedPasswordSourceMap.ContainsKey($passwordId)) {
-            $row = Merge-ITGluePasswordExportValues -Password $row -ExportRow $IdOrganizationMap[$passwordId]
+        $row = Merge-ITGluePasswordExportValues -Password $row -ExportRow $IdOrganizationMap[$passwordId]
+        # A preparation cache entry may contain only fallback metadata after a
+        # failed request. Cache membership alone does not establish a credential.
+        # Retain skipped metadata for reporting without fetching credentials for
+        # ordinary passwords when only flexible asset fields are being imported.
+        $PasswordSelectedForImport = $ImportPasswords -eq $true -or $AssetPasswordImportIds.ContainsKey($passwordId)
+        if (-not $PasswordSelectedForImport -or $IdOrganizationMap.ContainsKey($passwordId) -or
+            -not [string]::IsNullOrWhiteSpace([string](Get-ITGluePasswordProperty $row.attributes 'password'))) {
             [void]$PasswordsInCSV.Add($row)
         } else {
             [void]$PasswordsNotInCSV.Add($row)
@@ -2183,6 +2199,16 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Passwords.json")) {
     }
     foreach ($itgpassword in $PasswordsNotInCSV) {
         $FullPassword = Get-ITGlueAccessData -Response (Get-ITGluePasswordsWithRetry -id $itgpassword.id -include 'related_items,user_resource_accesses,group_resource_accesses')
+        $FullPasswordAttributes = Get-ITGluePasswordProperty $FullPassword 'attributes'
+        $PasswordValueWasReturned = if ($FullPasswordAttributes -is [System.Collections.IDictionary]) {
+            $FullPasswordAttributes.Contains('password')
+        } else {
+            $null -ne $FullPasswordAttributes.PSObject.Properties['password']
+        }
+        if (-not $PasswordValueWasReturned) {
+            throw "IT Glue password $($itgpassword.id) returned no password attribute; it cannot be treated as an empty or vaulted password."
+        }
+        $FullPassword = Merge-ITGluePasswordExportValues -Password $FullPassword -ExportRow $itgpassword.attributes
         [void]$MatchedPasswords.Add(
             [PSCustomObject]@{
                 "Name"       = $itgpassword.attributes.name
@@ -2198,22 +2224,26 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Passwords.json")) {
 
     $StandaloneEmbeddedPasswordIds = Get-ITGlueStandaloneEmbeddedPasswordIds -Passwords @($MatchedPasswords) -FieldPasswords @($MatchedAssetPasswords)
 
+    $PasswordImportCandidates = @($MatchedPasswords | Where-Object {
+        $_.Matched -eq $false -and ($ImportPasswords -eq $true -or $AssetPasswordImportIds.ContainsKey([string]$_.ITGID))
+    })
+
     Write-Host "Passwords to Migrate"
-    $MatchedPasswords | Sort-Object Name |  Select-Object Name | Format-Table
+    $PasswordImportCandidates | Sort-Object Name | Select-Object Name | Format-Table
 
 
-    $UnmappedPasswordCount = ($MatchedPasswords | Where-Object { $_.Matched -eq $false } | measure-object).count
+    $UnmappedPasswordCount = $PasswordImportCandidates.Count
 
-    if ($ImportPasswords -eq $true -and $UnmappedPasswordCount -gt 0) {
+    if ($UnmappedPasswordCount -gt 0) {
 
-        $importOption = Get-ImportMode -ImportName "Passwords"
+        $importOption = if ($ImportPasswords -eq $true) { Get-ImportMode -ImportName 'Passwords' } else { 'A' }
 
         if (($importOption -eq "A") -or ($importOption -eq "S") ) {		
 
             foreach ($company in $CompaniesToMigrate) {
                 Write-Host "Migrating $($company.CompanyName)" -ForegroundColor Green
 
-                foreach ($unmatchedPassword in ($MatchedPasswords | Where-Object { $_.Matched -eq $false -and $company.ITGCompanyObject.id -eq $_."ITGObject".attributes."organization-id" })) {
+                foreach ($unmatchedPassword in ($PasswordImportCandidates | Where-Object { $company.ITGCompanyObject.id -eq $_."ITGObject".attributes."organization-id" })) {
 
                     Confirm-Import -ImportObjectName "$($unmatchedPassword.Name)" -ImportObject $unmatchedPassword -ImportSetting $ImportOption
 
@@ -2413,11 +2443,10 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Passwords.json")) {
 
 
     } else {
-        if ($UnmappedPasswordCount -eq 0) {
+        if ($ImportPasswords -eq $true) {
             Write-Host "All Passwords matched, no migration required" -foregroundcolor green
         } else {
-            Write-Host "Warning Import passwords is set to disabled so the above unmatched passwords will not have data migrated" -foregroundcolor red
-            Write-TimedMessage -Timeout 3 -Message "Press any key to continue or CTRL+C to quit"  -DefaultResponse "continue wrap-up of passwords, please."
+            Write-Host 'Ordinary password import is disabled; no routed flexible asset passwords require migration.' -ForegroundColor Yellow
         }
     }
 

@@ -26,6 +26,10 @@ function Merge-ITGluePasswordExportValues {
             $attributes[$name] = $fallback
         }
     }
+    # A detail response can reveal OTP that was missing/false in the earlier
+    # index response. Preserve that evidence along with the cached seed.
+    $fallbackOtpEnabled = Get-ITGluePasswordProperty $ExportRow 'otp-enabled'
+    if ([string]$fallbackOtpEnabled -in @('True', '1')) { $attributes['otp-enabled'] = $true }
     $copy['attributes'] = [pscustomobject]$attributes
     [pscustomobject]$copy
 }

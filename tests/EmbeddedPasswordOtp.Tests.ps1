@@ -55,12 +55,21 @@ foreach ($enabled in @($false, 'false', '0', $null)) {
     Assert-Otp (-not (Test-ITGluePasswordHasOtp @{attributes=@{'otp-enabled'=$enabled}})) 'A false/missing OTP flag enabled standalone routing.'
 }
 Assert-Otp (Test-ITGluePasswordHasOtp @{attributes=@{otp_secret=$apiSeed}}) 'An API seed without an enabled flag was overlooked.'
+$flagMerge = Merge-ITGluePasswordExportValues $fixtures['1'] @{'otp-enabled'=$true}
+Assert-Otp ($flagMerge.attributes.'otp-enabled' -eq $true -and -not $fixtures['1'].attributes.'otp-enabled') 'An OTP flag from detail metadata was lost or mutated the index source.'
 
 $apiCalls = [System.Collections.Generic.List[string]]::new()
+$failedRequests = @{}
+$metadataOnlyRequests = @{}
 function Get-ITGluePasswordsWithRetry {
     param($Id, $Include, $RequestGate)
     $apiCalls.Add([string]$Id)
-    if (-not $fixtures.ContainsKey([string]$Id)) { throw 'Simulated missing metadata' }
+    if ($failedRequests.ContainsKey([string]$Id) -or -not $fixtures.ContainsKey([string]$Id)) { throw 'Simulated missing metadata' }
+    if ($metadataOnlyRequests.ContainsKey([string]$Id)) {
+        $copy=$fixtures[[string]$Id] | ConvertTo-Json -Depth 20 | ConvertFrom-Json
+        $copy.attributes.PSObject.Properties.Remove('password')
+        return @{data=$copy}
+    }
     @{data=$fixtures[[string]$Id]}
 }
 $assets = @(101..106 | ForEach-Object {
@@ -188,15 +197,18 @@ Export-ModuleMember -Function Get-ITGluePasswords,Add-ITGlueBaseURI,Add-ITGlueAP
     $ManualActions = [System.Collections.ArrayList]::new()
     $PasswordsInCSV = [System.Collections.ArrayList]::new()
     $PasswordsNotInCSV = [System.Collections.ArrayList]::new()
-    $ImportPasswords=$true; $AllowEmptyPasswords=$true; $ImportsMigrated=0
-    function Get-ImportMode { param($ImportName) 'A' }
+    $ImportPasswords=$true; $ImportFlexibleAssets=$true; $AllowEmptyPasswords=$true; $ImportsMigrated=0
+    function Get-ImportMode { param($ImportName) if (-not $ImportPasswords) { throw 'Ordinary password import is disabled; do not prompt to enable it.' }; 'A' }
     function Confirm-Import { param($ImportObjectName,$ImportObject,$ImportSetting) }
     function Get-ITGlueAccessData { param($Response) $Response.data }
+    function Write-TimedMessage { param($Timeout,$Message,$DefaultResponse) }
     function Find-MigratedItem { param($ITGID) if ($ITGID -eq 900) { @{HuduID=9009} } else { throw 'Unexpected non-trait parent lookup' } }
+    $passwordWrites=[System.Collections.Generic.List[object]]::new()
     function New-HuduPassword {
         param($name,$company_id,$description,$in_portal,$password,$url,$username,$otpsecret,$passwordable_type,$passwordable_id)
         $copy=@{}; foreach ($key in $PSBoundParameters.Keys) { $copy[$key]=$PSBoundParameters[$key] }
         $created.Add([pscustomobject]$copy)
+        $passwordWrites.Add([pscustomobject]$copy)
         @{asset_password=[pscustomobject]@{id=2000+$created.Count;name=$name;url="/passwords/$($created.Count)"}}
     }
     # The main script uses non-strict property access for optional API attributes.
@@ -224,6 +236,80 @@ Export-ModuleMember -Function Get-ITGluePasswords,Add-ITGlueBaseURI,Add-ITGlueAP
 
     $missingParent = [pscustomobject]@{ITGID='2';ITGObject=$fixtures['2']}
     Assert-Otp ($null -eq (Resolve-ITGlueFlexibleAssetPasswordParent $missingParent @($wrongOrg,$traitCollision))) 'A missing parent resolved across organizations or via the trait ID.'
+
+    $runPasswordScenario = {
+        param([bool]$ImportPasswordRecords, [bool]$ImportAssetRecords, [object[]]$Mappings, [object[]]$Records, [object[]]$ExportRows)
+        Set-StrictMode -Off
+        $created=[System.Collections.Generic.List[object]]::new()
+        $warningMessages=[System.Collections.Generic.List[string]]::new()
+        $MatchedAssetPasswords=@($Mappings | ConvertTo-Json -Depth 30 | ConvertFrom-Json)
+        foreach ($mapping in $MatchedAssetPasswords) {
+            if ($mapping.Destination -eq 'Standalone password') { $mapping.HuduID=''; $mapping.Matched=$false; $mapping.Imported='Pending standalone' }
+        }
+        $ITGPasswords=@($Records | ConvertTo-Json -Depth 30 | ConvertFrom-Json)
+        $ITGPasswordsRaw=@($ExportRows)
+        $PasswordsInCSV=[System.Collections.ArrayList]::new()
+        $PasswordsNotInCSV=[System.Collections.ArrayList]::new()
+        $ManualActions=[System.Collections.ArrayList]::new()
+        $ImportPasswords=$ImportPasswordRecords; $ImportFlexibleAssets=$ImportAssetRecords; $ImportsMigrated=0
+        $apiCalls.Clear()
+        . $passwordImport 3>&1 6>$null | ForEach-Object {
+            if ($_ -is [System.Management.Automation.WarningRecord]) { $warningMessages.Add($_.Message) }
+        }
+        [pscustomobject]@{Created=@($created);Warnings=@($warningMessages);ManualActions=@($ManualActions);FieldMappings=@($MatchedAssetPasswords);Passwords=@($MatchedPasswords);ApiCalls=@($apiCalls)}
+    }
+    $metadataRows = @($fixtures.Values | ForEach-Object {
+        $copy=$_ | ConvertTo-Json -Depth 20 | ConvertFrom-Json
+        $copy.attributes.PSObject.Properties.Remove('password')
+        $copy.attributes.PSObject.Properties.Remove('otp_secret')
+        $copy
+    })
+    $assetOnly = & $runPasswordScenario $false $true $fieldMappings $metadataRows $csvRows
+
+    # Preparation failed, then the detail endpoint recovered before password import.
+    # A previously merged seed must survive even when the CSV is now unavailable.
+    $fixtures['12']=New-PasswordFixture 12 19 106 $true
+    $failedRequests['12']=$true
+    $failedPlan=Get-ITGlueEmbeddedPasswordFieldPlan -Value '12' -Asset $assets[5] -FieldName credential -PasswordExportMap @{'12'=@{otp_secret=$csvSeed}}
+    $failedRequests.Remove('12')
+    $unresolvedMapping=[pscustomobject]@{ITGID='12';Name='Password 12';HuduID='';ParentHuduID=1006;Matched=$false;Imported='Pending standalone';Destination='Standalone password';ITGObject=$failedPlan.Passwords[0]}
+    $metadata12=$fixtures['12'] | ConvertTo-Json -Depth 20 | ConvertFrom-Json
+    $metadata12.attributes.PSObject.Properties.Remove('password')
+    $metadata12.attributes.PSObject.Properties.Remove('otp_secret')
+    $recovered = & $runPasswordScenario $true $true @($unresolvedMapping) @($metadata12) @()
+    Assert-Otp ($assetOnly.Created.Count -eq 6 -and @($assetOnly.Created | Where-Object name -in @('Password 7','Password 8','Password 9')).Count -eq 0) 'Disabling ordinary password import dropped routed asset passwords or imported unrelated passwords.'
+    Assert-Otp ($assetOnly.ApiCalls.Count -eq 0 -and @($assetOnly.Passwords | Where-Object ITGID -eq '9').Count -eq 1) 'Asset-only import fetched unrelated credentials or removed skipped password metadata from reporting.'
+    Assert-Otp ($recovered.ApiCalls.Count -eq 1 -and $recovered.ApiCalls[0] -eq '12' -and $recovered.Created[0].password -eq 'api-value-12' -and $recovered.Created[0].otpsecret -ceq $csvSeed) 'An unresolved cache entry bypassed hydration or lost its cached OTP seed.'
+
+    $bothDisabled = & $runPasswordScenario $false $false $fieldMappings $metadataRows $csvRows
+    Assert-Otp ($bothDisabled.Created.Count -eq 0 -and $bothDisabled.ApiCalls.Count -eq 0) 'Disabling both imports still migrated or hydrated passwords.'
+    $writesBeforeFailure=$passwordWrites.Count
+    $failedRequests['12']=$true
+    $detailFailure=$null
+    try { $null = & $runPasswordScenario $true $true @($unresolvedMapping) @($metadata12) @() }
+    catch { $detailFailure=$_ }
+    finally { $failedRequests.Remove('12') }
+    Assert-Otp ($null -ne $detailFailure -and $detailFailure.Exception.Message -match 'Simulated missing metadata' -and $passwordWrites.Count -eq $writesBeforeFailure) 'A repeated hydration failure created a placeholder or was marked migrated.'
+    $metadataOnlyRequests['12']=$true
+    $missingValueFailure=$null
+    try { $null = & $runPasswordScenario $true $true @($unresolvedMapping) @($metadata12) @() }
+    catch { $missingValueFailure=$_ }
+    finally { $metadataOnlyRequests.Remove('12') }
+    Assert-Otp ($null -ne $missingValueFailure -and $missingValueFailure.Exception.Message -match 'returned no password attribute' -and $passwordWrites.Count -eq $writesBeforeFailure) 'A detail response without a password attribute was treated as a confirmed empty password.'
+
+    # Successfully retrieved empty/vaulted values still honor AllowEmptyPasswords.
+    $fixtures['13']=New-PasswordFixture 13 20 106
+    $fixtures['13'].attributes.password=$null
+    $vaultMapping=[pscustomobject]@{ITGID='13';Name='Password 13';HuduID='';ParentHuduID=1006;Matched=$false;Imported='Pending standalone';Destination='Standalone password';ITGObject=$fixtures['13']}
+    $vaulted = & $runPasswordScenario $true $true @($vaultMapping) @($fixtures['13']) @()
+    Assert-Otp ($vaulted.ApiCalls.Count -eq 1 -and $vaulted.Created.Count -eq 1 -and $vaulted.Created[0].password -eq 'A256GCM.WAS-BLANK-REPLACE-WITH-REAL-PASSWORD') 'A successfully retrieved empty/vaulted password no longer honored the explicit placeholder setting.'
+
+    $staleIndex=$fixtures['5'] | ConvertTo-Json -Depth 20 | ConvertFrom-Json
+    $staleIndex.attributes.'otp-enabled'=$false
+    $staleIndex.attributes.PSObject.Properties.Remove('password')
+    $staleIndex.attributes.PSObject.Properties.Remove('otp_secret')
+    $cachedOtp = & $runPasswordScenario $true $true @($fieldMappings | Where-Object ITGID -eq '5') @($staleIndex) @()
+    Assert-Otp ($cachedOtp.Created.Count -eq 1 -and @($cachedOtp.ManualActions | Where-Object Type -eq 'Password - TOTP').Count -eq 1) 'OTP-enabled detail metadata was lost when an earlier index response reported false.'
     Write-Output "Passed $checks embedded password OTP checks (offline)."
 } finally {
     # Delete only the known temporary files and then the empty test directory.
