@@ -1057,7 +1057,7 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\AssetLayouts.json")) 
                 Write-Host "Fetching Flexible Assets for $($UnmatchedLayout.Name) to determine whether the layout has assets in scope"
                 $FlexAssetsSelect = {
                     Invoke-ITGlueCommandWithRetry -OperationName "Flexible assets for layout $($UnmatchedLayout.ITGID), page $i" -Operation {
-                        Get-ITGlueAccessData -Response (Get-ITGlueFlexibleAssets -page_size 1000 -page_number $i -filter_flexible_asset_type_id $UnmatchedLayout.ITGID -include 'related_items,user_resource_accesses,group_resource_accesses')
+                        Get-ITGlueAccessData -Response (Get-ITGlueFlexibleAssets -page_size 1000 -page_number $i -filter_flexible_asset_type_id $UnmatchedLayout.ITGID -include 'related_items,user_resource_accesses,group_resource_accesses' -ErrorAction Stop)
                     }
                 }
                 $FlexAssets = Import-ITGlueItems -ItemSelect $FlexAssetsSelect
@@ -1122,7 +1122,7 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\AssetLayouts.json")) 
                 Write-Host "Fetching Flexible Assets from IT Glue (This may take a while)"
                 $FlexAssetsSelect = {
                     Invoke-ITGlueCommandWithRetry -OperationName "Flexible assets for layout $($UpdateLayout.ITGID), page $i" -Operation {
-                        Get-ITGlueAccessData -Response (Get-ITGlueFlexibleAssets -page_size 1000 -page_number $i -filter_flexible_asset_type_id $UpdateLayout.ITGID -include 'related_items,user_resource_accesses,group_resource_accesses')
+                        Get-ITGlueAccessData -Response (Get-ITGlueFlexibleAssets -page_size 1000 -page_number $i -filter_flexible_asset_type_id $UpdateLayout.ITGID -include 'related_items,user_resource_accesses,group_resource_accesses' -ErrorAction Stop)
                     }
                 }
                 $FlexAssets = Import-ITGlueItems -ItemSelect $FlexAssetsSelect

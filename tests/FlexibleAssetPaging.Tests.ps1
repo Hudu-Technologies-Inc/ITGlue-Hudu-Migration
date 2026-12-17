@@ -22,19 +22,32 @@ $secondPage = @([pscustomobject]@{
 })
 $calls = [Collections.Generic.List[int]]::new()
 $sleeps = [Collections.Generic.List[int]]::new()
-$failure = 'Transient'
+$apiState = @{ Failure='Transient'; Calls=$calls; FirstPage=$firstPage; SecondPage=$secondPage }
 function Start-Sleep { param([int]$Seconds) $sleeps.Add($Seconds) }
-function Get-ITGlueFlexibleAssets {
-    [CmdletBinding()]
-    param($page_size, $page_number, $filter_flexible_asset_type_id, $include)
-    $calls.Add($page_number)
-    Assert-FlexiblePaging ($page_size -eq 1000 -and $filter_flexible_asset_type_id -eq 4338 -and $include -eq 'related_items,user_resource_accesses,group_resource_accesses') 'The page request lost its layout, size, or includes.'
-    if ($page_number -eq 2) {
-        if ($failure -eq 'Permanent') { Write-Error 'HTTP 403 fixture failure'; return }
-        if ($failure -eq 'Transient' -and @($calls | Where-Object { $_ -eq 2 }).Count -eq 1) { Write-Error 'HTTP 503 fixture failure'; return }
+$apiModule = New-Module -Name FlexibleAssetPagingFixture -ArgumentList $apiState -ScriptBlock {
+    param($State)
+    # Match ITGlueAPIv2's module boundary and catch { Write-Error $_ } behavior.
+    # A caller's preference alone must not make this fixture terminate errors.
+    $ErrorActionPreference = 'Continue'
+    function Get-ITGlueFlexibleAssets {
+        [CmdletBinding()]
+        param($page_size, $page_number, $filter_flexible_asset_type_id, $include)
+        $State.Calls.Add($page_number)
+        if ($page_size -ne 1000 -or $filter_flexible_asset_type_id -ne 4338 -or $include -ne 'related_items,user_resource_accesses,group_resource_accesses') {
+            throw 'The page request lost its layout, size, or includes.'
+        }
+        if ($page_number -eq 2) {
+            try {
+                if ($State.Failure -eq 'Permanent') { throw 'HTTP 403 fixture failure' }
+                if ($State.Failure -eq 'Exhausted' -or ($State.Failure -eq 'Transient' -and @($State.Calls | Where-Object { $_ -eq 2 }).Count -eq 1)) {
+                    throw 'HTTP 503 fixture failure'
+                }
+            } catch { Write-Error $_; return }
+        }
+        $data = if ($page_number -eq 1) { $State.FirstPage } else { $State.SecondPage }
+        [pscustomobject]@{data=@($data);included=@()}
     }
-    $data = if ($page_number -eq 1) { $firstPage } else { $secondPage }
-    [pscustomobject]@{data=@($data);included=@()}
+    Export-ModuleMember -Function Get-ITGlueFlexibleAssets
 }
 
 $tokens = $null; $parseErrors = $null
@@ -43,21 +56,36 @@ Assert-FlexiblePaging ($parseErrors.Count -eq 0) 'The migration script failed to
 $selectors = @($main.FindAll({param($node) $node -is [Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Extent.Text -eq '$FlexAssetsSelect'}, $true))
 Assert-FlexiblePaging ($selectors.Count -eq 2) 'The regression no longer covers both flexible-asset list paths.'
 $UnmatchedLayout = @{ITGID=4338}; $UpdateLayout = @{ITGID=4338}; $MigrationName = 'Offline Users'
-foreach ($selector in $selectors) {
-    # Execute the real callback assignment, including its retry policy.
-    . ([scriptblock]::Create($selector.Extent.Text))
-    $calls.Clear(); $sleeps.Clear(); $failure = 'Transient'
-    $result = @(Import-ITGlueItems -ItemSelect $FlexAssetsSelect -WarningAction SilentlyContinue 6>$null)
-    Assert-FlexiblePaging ($result.Count -eq 1001 -and @($result | Where-Object id -eq '2668069').Count -eq 1) 'The second-page asset was silently lost after a transient request failure.'
-    Assert-FlexiblePaging (($calls -join ',') -eq '1,2,2' -and $sleeps.Count -eq 1) 'Retry repeated a successful page, skipped a page, or did not back off.'
-    Assert-FlexiblePaging (@($result | Where-Object { $_.attributes.'organization-id' -eq 91778 }).Count -eq 1) 'Filtering to the selected organization lost the second-page asset.'
+Import-Module $apiModule
+try {
+    foreach ($selector in $selectors) {
+        # Execute the real callback assignment, including its retry policy.
+        . ([scriptblock]::Create($selector.Extent.Text))
+        $calls.Clear(); $sleeps.Clear(); $apiState.Failure = 'Transient'
+        $result = @(& {
+            $ErrorActionPreference = 'Continue'
+            $items = @(Import-ITGlueItems -ItemSelect $FlexAssetsSelect 3>$null 6>$null)
+            Assert-FlexiblePaging ($ErrorActionPreference -eq 'Continue') 'A recovered request changed the caller error preference.'
+            $items
+        })
+        Assert-FlexiblePaging ($result.Count -eq 1001 -and @($result | Where-Object id -eq '2668069').Count -eq 1) 'The second-page asset was silently lost after a transient request failure.'
+        Assert-FlexiblePaging (($calls -join ',') -eq '1,2,2' -and $sleeps.Count -eq 1) 'Retry repeated a successful page, skipped a page, or did not back off.'
+        Assert-FlexiblePaging (@($result | Where-Object { $_.attributes.'organization-id' -eq 91778 }).Count -eq 1) 'Filtering to the selected organization lost the second-page asset.'
 
-    $calls.Clear(); $failure = 'Permanent'
-    $escaped = [Collections.Generic.List[object]]::new(); $caught = $false
-    try { Import-ITGlueItems -ItemSelect $FlexAssetsSelect 6>$null | ForEach-Object { $escaped.Add($_) } }
-    catch { $caught = $true }
-    Assert-FlexiblePaging ($caught -and $escaped.Count -eq 0 -and ($calls -join ',') -eq '1,2') 'A permanent later-page failure returned a partial import or was retried.'
-}
+        $calls.Clear(); $apiState.Failure = 'Permanent'
+        $escaped = [Collections.Generic.List[object]]::new(); $caught = $false
+        try { Import-ITGlueItems -ItemSelect $FlexAssetsSelect 6>$null | ForEach-Object { $escaped.Add($_) } }
+        catch { $caught = $true }
+        Assert-FlexiblePaging ($caught -and $escaped.Count -eq 0 -and ($calls -join ',') -eq '1,2') 'A permanent later-page failure returned a partial import or was retried.'
+
+        $calls.Clear(); $sleeps.Clear(); $apiState.Failure = 'Exhausted'
+        $escaped.Clear(); $caught = $null
+        try { Import-ITGlueItems -ItemSelect $FlexAssetsSelect 3>$null 6>$null | ForEach-Object { $escaped.Add($_) } }
+        catch { $caught = $_ }
+        Assert-FlexiblePaging ($null -ne $caught -and (Get-ITGlueApiExceptionStatusCode -ErrorRecord $caught) -eq 503 -and $escaped.Count -eq 0) 'Exhausted retries lost the HTTP error or returned a partial import.'
+        Assert-FlexiblePaging ($calls.Count -eq 10 -and $calls[0] -eq 1 -and @($calls | Where-Object { $_ -eq 2 }).Count -eq 9 -and $sleeps.Count -eq 8) 'The retry limit changed or a successful page was fetched again.'
+    }
+} finally { Remove-Module $apiModule }
 & {
     # A client that emits a nonterminating error must still abort the collection,
     # even when the caller normally permits nonterminating errors.
