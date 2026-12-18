@@ -348,7 +348,7 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Companies.json")) {
 
     #Import Locations
     Write-Host "Fetching Locations from IT Glue" -ForegroundColor Green
-    $LocationsSelect = { (Get-ITGlueLocations -page_size 1000 -page_number $i -include related_items).data }
+    $LocationsSelect = { Get-ITGlueAccessData -Response (Get-ITGlueLocations -page_size 1000 -page_number $i -include 'related_items,user_resource_accesses,group_resource_accesses') }
     $ITGLocations = Import-ITGlueItems -ItemSelect $LocationsSelect
     if ($ScopedMigration) {
         $OriginalLocationsCount = $($ITGLocations.count)
@@ -686,7 +686,7 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Configurations.json")
         $ITGConfigurations = $PreflightITGConfigurations
         Write-Host "Using IT Glue configurations retrieved during pre-flight." -ForegroundColor DarkGray
     } else {
-        $ConfigurationsSelect = { (Get-ITGlueConfigurations -page_size 1000 -page_number $i -include related_items).data }
+        $ConfigurationsSelect = { Get-ITGlueAccessData -Response (Get-ITGlueConfigurations -page_size 1000 -page_number $i -include 'related_items,user_resource_accesses,group_resource_accesses') }
         $ITGConfigurations = Import-ITGlueItems -ItemSelect $ConfigurationsSelect
     }
     $ITGConfigurations = $ITGConfigurations |select @{n='HuduCompanyId';e={ $ITGCompaniesHashTable["$($_.attributes.'organization-id')"].huduid}},*
@@ -881,7 +881,7 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Contacts.json")) {
     $null = Start-MigrationJob -Name "Contacts"
 
     Write-Host "Fetching Contacts from IT Glue" -ForegroundColor Green
-    $ContactsSelect = { (Get-ITGlueContacts -page_size 1000 -page_number $i -include related_items).data }
+    $ContactsSelect = { Get-ITGlueAccessData -Response (Get-ITGlueContacts -page_size 1000 -page_number $i -include 'related_items,user_resource_accesses,group_resource_accesses') }
     $ITGContacts = Import-ITGlueItems -ItemSelect $ContactsSelect
     $ITGContacts = $ITGContacts |select @{n='HuduCompanyId';e={ $ITGCompaniesHashTable["$($_.attributes.'organization-id')"].huduid}},*
 
@@ -972,6 +972,14 @@ Start-PreloadedRelationDataJob -RelationType Contacts -ItgObjects @($MatchedCont
 
 	
 ############################### Flexible Asset Layouts and Assets ###############################
+$ITGPasswordsForLayouts = $null
+$PasswordLayoutExportMap = @{}
+if (Test-Path -LiteralPath "$ITGlueExportPath\passwords.csv" -PathType Leaf) {
+    foreach ($passwordRow in @(Import-CSV -Path "$ITGlueExportPath\passwords.csv" -ErrorAction Stop)) {
+        $PasswordLayoutExportMap[[string]$passwordRow.id] = $passwordRow
+    }
+}
+$PasswordLayoutMetadataMap = @{}
 #Check for Layouts Resume
 if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\AssetLayouts.json")) {
     Write-Host "Loading Previous Asset Layouts Migration"
@@ -1055,7 +1063,11 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\AssetLayouts.json")) 
             $LayoutCacheKey = [string]$UnmatchedLayout.ITGID
             if (-not $FlexAssetsByLayoutId.ContainsKey($LayoutCacheKey)) {
                 Write-Host "Fetching Flexible Assets for $($UnmatchedLayout.Name) to determine whether the layout has assets in scope"
-                $FlexAssetsSelect = { (Get-ITGlueFlexibleAssets -page_size 1000 -page_number $i -filter_flexible_asset_type_id $UnmatchedLayout.ITGID -include related_items).data }
+                $FlexAssetsSelect = {
+                    Invoke-ITGlueCommandWithRetry -OperationName "Flexible assets for layout $($UnmatchedLayout.ITGID), page $i" -Operation {
+                        Get-ITGlueAccessData -Response (Get-ITGlueFlexibleAssets -page_size 1000 -page_number $i -filter_flexible_asset_type_id $UnmatchedLayout.ITGID -include 'related_items,user_resource_accesses,group_resource_accesses' -ErrorAction Stop)
+                    }
+                }
                 $FlexAssets = Import-ITGlueItems -ItemSelect $FlexAssetsSelect
 
                 if ($ScopedMigration) {
@@ -1116,7 +1128,11 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\AssetLayouts.json")) 
             } else {
                 # Grab all the Assets for the layout
                 Write-Host "Fetching Flexible Assets from IT Glue (This may take a while)"
-                $FlexAssetsSelect = { (Get-ITGlueFlexibleAssets -page_size 1000 -page_number $i -filter_flexible_asset_type_id $UpdateLayout.ITGID -include related_items).data }
+                $FlexAssetsSelect = {
+                    Invoke-ITGlueCommandWithRetry -OperationName "Flexible assets for layout $($UpdateLayout.ITGID), page $i" -Operation {
+                        Get-ITGlueAccessData -Response (Get-ITGlueFlexibleAssets -page_size 1000 -page_number $i -filter_flexible_asset_type_id $UpdateLayout.ITGID -include 'related_items,user_resource_accesses,group_resource_accesses' -ErrorAction Stop)
+                    }
+                }
                 $FlexAssets = Import-ITGlueItems -ItemSelect $FlexAssetsSelect
 
                 if ($ScopedMigration) {
@@ -1134,6 +1150,17 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\AssetLayouts.json")) 
                 continue
             }
             $fullyPopulated = if ($FlexLayoutFields -and $FlexLayoutFields.count -gt 1 -and $FlexAssets -and $FlexAssets.count -gt 1) {Get-ITGFieldPopulated -FlexLayoutFields $FlexLayoutFields -FlexAssets $FlexAssets} else {@{}}
+
+            $PasswordLayoutOmissions = @{}
+            if (@($FlexLayoutFields | Where-Object { $_.attributes.kind -eq 'Password' }).Count -gt 0) {
+                if ($null -eq $ITGPasswordsForLayouts) {
+                    Write-Host 'Fetching password metadata to check TOTP eligibility before creating layout fields.' -ForegroundColor Cyan
+                    $LayoutPasswordSelect = { Get-ITGlueAccessData -Response (Get-ITGluePasswordsWithRetry -page_size 1000 -page_number $i -include 'user_resource_accesses,group_resource_accesses') }
+                    $ITGPasswordsForLayouts = @(Import-ITGlueItems -ItemSelect $LayoutPasswordSelect -MigrationName 'Password layout eligibility')
+                    foreach ($password in $ITGPasswordsForLayouts) { $PasswordLayoutMetadataMap[[string]$password.id] = $password }
+                }
+                $PasswordLayoutOmissions = Get-ITGluePasswordLayoutOmissions -Fields @($FlexLayoutFields) -Assets @($FlexAssets) -PasswordExportMap $PasswordLayoutExportMap -PasswordMetadataMap $PasswordLayoutMetadataMap
+            }
 
             $UpdateLayoutFields = foreach ($ITGField in $FlexLayoutFields) {
                 $ITGFieldRequired = [bool]$ITGField.Attributes.required
@@ -1153,6 +1180,8 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\AssetLayouts.json")) 
                 $supported = $true
 
                 $numberMapping = $null
+                $PasswordDestination = $null
+                $PasswordRoutingReason = $null
 		
                 switch ($ITGField.Attributes.kind) {
                     "Checkbox" {
@@ -1229,7 +1258,15 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\AssetLayouts.json")) 
                         }
                     }
                     "Password" {
-                        $LayoutField.add("field_type", "Password")
+                        $PasswordRoutingReason = $PasswordLayoutOmissions[[string]$ITGField.Attributes.'name-key']
+                        if ($PasswordRoutingReason) {
+                            $supported = $false
+                            $PasswordDestination = 'Standalone password'
+                            $LayoutField = $null
+                            Write-Host "Omitting password field '$($ITGField.Attributes.name)' from layout '$($UpdateLayout.Name)' ($PasswordRoutingReason); all passwords using this field will be attached to their assets as standalone passwords." -ForegroundColor Yellow
+                        } else {
+                            $LayoutField.add("field_type", "Password")
+                        }
                     }
                 }
 
@@ -1253,6 +1290,8 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\AssetLayouts.json")) 
                     ITGParsedName   = $ITGField.Attributes."name-key"
                     HuduParsedName  = ($ITGField.Attributes.name -replace " ", "_").ToLower()
                     Supported       = $supported
+                    PasswordDestination = $PasswordDestination
+                    PasswordRoutingReason = $PasswordRoutingReason
                     HuduLayoutField = $LayoutField
                     SourceNumberType = Get-HuduNumberProperty $numberMapping 'SourceNumberType'
                     SourceDecimals   = Get-HuduNumberProperty $numberMapping 'SourceDecimals'
@@ -1299,7 +1338,10 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Assets.json")) {
     $null = Start-MigrationJob -Name "Assets"
 
     # Load raw passwords for embedded fields and future use
-    $ITGPasswordsRaw = Import-CSV -Path "$ITGlueExportPath\passwords.csv"
+    $ITGPasswordsRaw = @()
+    if (Test-Path -LiteralPath "$ITGlueExportPath\passwords.csv" -PathType Leaf) {
+        $ITGPasswordsRaw = @(Import-CSV -Path "$ITGlueExportPath\passwords.csv" -ErrorAction Stop)
+    }
     
     if ($ImportFlexibleAssets -eq $true) {
         $RelationsToCreate = [System.Collections.ArrayList]@()
@@ -2065,9 +2107,9 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Passwords.json")) {
 
     #Import Passwords
     Write-Host "Fetching Passwords from IT Glue" -ForegroundColor Green
-    $PasswordSelect = { (Get-ITGluePasswordsWithRetry -page_size 1000 -page_number $i).data }
+    $PasswordSelect = { Get-ITGlueAccessData -Response (Get-ITGluePasswordsWithRetry -page_size 1000 -page_number $i -include 'user_resource_accesses,group_resource_accesses') }
 
-    $ITGPasswords = Import-ITGlueItems -ItemSelect $PasswordSelect -MigrationName 'Passwords'
+    $ITGPasswords = if ($null -ne $ITGPasswordsForLayouts) { $ITGPasswordsForLayouts } else { Import-ITGlueItems -ItemSelect $PasswordSelect -MigrationName 'Passwords' }
 
     if ($ScopedMigration) {
         $OriginalPasswordsCount = $($ITGPasswords.count)
@@ -2078,14 +2120,11 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Passwords.json")) {
 
     try {
         Write-Host "Loading Passwords from CSV for faster import" -foregroundcolor Cyan
-        $ITGPasswordsRaw = Import-CSV -Path "$ITGlueExportPath\passwords.csv"
+        $ITGPasswordsRaw = @(Import-CSV -Path "$ITGlueExportPath\passwords.csv" -ErrorAction Stop)
     }
-	catch {
-        $ITGPasswordsSingle = foreach ($ITGRawPass in $ITGPasswords) {
-            $ITGPassword = (Get-ITGluePasswordsWithRetry -id $ITGRawPass.id -include related_items).data
-            $ITGPassword
-        }
-        $ITGPasswords = $ITGPasswordsSingle
+    catch {
+        $ITGPasswordsRaw = @()
+        Write-Warning 'Passwords CSV is unavailable; retrieving password values from the API. OTP seeds may still require a fresh CSV export.'
     }
     
     Write-Host "$($ITGPasswords.count) IT Glue Passwords Found"
@@ -2095,16 +2134,49 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Passwords.json")) {
 
     $IdOrganizationMap = @{}
     foreach ($row in $ITGPasswordsRaw) {
-        $IdOrganizationMap[[string]$row.id] = @{
-            'password' = $row.password
-            'otp_secret' = $row.otp_secret
+        $IdOrganizationMap[[string]$row.id] = $row
+    }
+    $EmbeddedPasswordSourceMap = @{}
+    foreach ($fieldPassword in $MatchedAssetPasswords) {
+        $EmbeddedPasswordSourceMap[[string]$fieldPassword.ITGID] = $fieldPassword.ITGObject
+    }
+    # These passwords were source asset field values. Keep them under the asset
+    # import setting when Hudu requires storing them as standalone passwords.
+    $AssetPasswordImportIds = @{}
+    if ($ImportFlexibleAssets -eq $true) {
+        foreach ($fieldPassword in $MatchedAssetPasswords) {
+            if ((Get-ITGluePasswordProperty $fieldPassword 'Destination') -eq 'Standalone password') {
+                $AssetPasswordImportIds[[string]$fieldPassword.ITGID] = $true
+            }
         }
     }
+    # An embedded password retrieved by ID may be absent from the list response.
+    # Keep every password routed out of an omitted layout field in the import.
+    $ListedPasswordIds = @{}
+    foreach ($password in $ITGPasswords) { $ListedPasswordIds[[string]$password.id] = $true }
+    $AdditionalFieldPasswords = @(foreach ($fieldPassword in $MatchedAssetPasswords) {
+        $passwordId = [string]$fieldPassword.ITGID
+        if ((Get-ITGluePasswordProperty $fieldPassword 'Destination') -eq 'Standalone password' -and
+            -not $ListedPasswordIds.ContainsKey($passwordId) -and $fieldPassword.ITGObject) {
+            $ListedPasswordIds[$passwordId] = $true
+            $fieldPassword.ITGObject
+        }
+    })
+    $ITGPasswords = @($ITGPasswords | Where-Object { $null -ne $_ }) + $AdditionalFieldPasswords
 
     foreach ($row in $ITGPasswords) {
-        if ($IdOrganizationMap.ContainsKey([string]$row.id) -eq $true) {
-            $row.attributes | Add-Member -MemberType 'NoteProperty' -Name 'password' -Value $IdOrganizationMap[[string]$row.id].password
-            $row.attributes | Add-Member -MemberType 'NoteProperty' -Name 'otp_secret' -Value $IdOrganizationMap[[string]$row.id].otp_secret
+        $passwordId = [string]$row.id
+        if ($EmbeddedPasswordSourceMap.ContainsKey($passwordId)) {
+            $row = Merge-ITGluePasswordExportValues -Password $row -ExportRow $EmbeddedPasswordSourceMap[$passwordId].attributes
+        }
+        $row = Merge-ITGluePasswordExportValues -Password $row -ExportRow $IdOrganizationMap[$passwordId]
+        # A preparation cache entry may contain only fallback metadata after a
+        # failed request. Cache membership alone does not establish a credential.
+        # Retain skipped metadata for reporting without fetching credentials for
+        # ordinary passwords when only flexible asset fields are being imported.
+        $PasswordSelectedForImport = $ImportPasswords -eq $true -or $AssetPasswordImportIds.ContainsKey($passwordId)
+        if (-not $PasswordSelectedForImport -or $IdOrganizationMap.ContainsKey($passwordId) -or
+            -not [string]::IsNullOrWhiteSpace([string](Get-ITGluePasswordProperty $row.attributes 'password'))) {
             [void]$PasswordsInCSV.Add($row)
         } else {
             [void]$PasswordsNotInCSV.Add($row)
@@ -2126,7 +2198,17 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Passwords.json")) {
         )
     }
     foreach ($itgpassword in $PasswordsNotInCSV) {
-        $FullPassword = (Get-ITGluePasswordsWithRetry -id $itgpassword.id -include related_items).data
+        $FullPassword = Get-ITGlueAccessData -Response (Get-ITGluePasswordsWithRetry -id $itgpassword.id -include 'related_items,user_resource_accesses,group_resource_accesses')
+        $FullPasswordAttributes = Get-ITGluePasswordProperty $FullPassword 'attributes'
+        $PasswordValueWasReturned = if ($FullPasswordAttributes -is [System.Collections.IDictionary]) {
+            $FullPasswordAttributes.Contains('password')
+        } else {
+            $null -ne $FullPasswordAttributes.PSObject.Properties['password']
+        }
+        if (-not $PasswordValueWasReturned) {
+            throw "IT Glue password $($itgpassword.id) returned no password attribute; it cannot be treated as an empty or vaulted password."
+        }
+        $FullPassword = Merge-ITGluePasswordExportValues -Password $FullPassword -ExportRow $itgpassword.attributes
         [void]$MatchedPasswords.Add(
             [PSCustomObject]@{
                 "Name"       = $itgpassword.attributes.name
@@ -2140,22 +2222,28 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Passwords.json")) {
         )
     }
 
+    $StandaloneEmbeddedPasswordIds = Get-ITGlueStandaloneEmbeddedPasswordIds -Passwords @($MatchedPasswords) -FieldPasswords @($MatchedAssetPasswords)
+
+    $PasswordImportCandidates = @($MatchedPasswords | Where-Object {
+        $_.Matched -eq $false -and ($ImportPasswords -eq $true -or $AssetPasswordImportIds.ContainsKey([string]$_.ITGID))
+    })
+
     Write-Host "Passwords to Migrate"
-    $MatchedPasswords | Sort-Object Name |  Select-Object Name | Format-Table
+    $PasswordImportCandidates | Sort-Object Name | Select-Object Name | Format-Table
 
 
-    $UnmappedPasswordCount = ($MatchedPasswords | Where-Object { $_.Matched -eq $false } | measure-object).count
+    $UnmappedPasswordCount = $PasswordImportCandidates.Count
 
-    if ($ImportPasswords -eq $true -and $UnmappedPasswordCount -gt 0) {
+    if ($UnmappedPasswordCount -gt 0) {
 
-        $importOption = Get-ImportMode -ImportName "Passwords"
+        $importOption = if ($ImportPasswords -eq $true) { Get-ImportMode -ImportName 'Passwords' } else { 'A' }
 
         if (($importOption -eq "A") -or ($importOption -eq "S") ) {		
 
             foreach ($company in $CompaniesToMigrate) {
                 Write-Host "Migrating $($company.CompanyName)" -ForegroundColor Green
 
-                foreach ($unmatchedPassword in ($MatchedPasswords | Where-Object { $_.Matched -eq $false -and $company.ITGCompanyObject.id -eq $_."ITGObject".attributes."organization-id" })) {
+                foreach ($unmatchedPassword in ($PasswordImportCandidates | Where-Object { $company.ITGCompanyObject.id -eq $_."ITGObject".attributes."organization-id" })) {
 
                     Confirm-Import -ImportObjectName "$($unmatchedPassword.Name)" -ImportObject $unmatchedPassword -ImportSetting $ImportOption
 
@@ -2164,27 +2252,33 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Passwords.json")) {
                     $PasswordableType = 'Asset'
                     $ParentItemID = $null
                     $RelatedWebsiteID = $null
+                    $CreateStandalonePassword = $unmatchedPassword.ITGObject.attributes.'resource-type' -ne 'flexible-asset-traits'
+
+                    if ($StandaloneEmbeddedPasswordIds.ContainsKey([string]$unmatchedPassword.ITGID) -and
+                        $unmatchedPassword.ITGObject.attributes.'resource-type' -eq 'flexible-asset-traits') {
+                        $ParentAsset = Resolve-ITGlueFlexibleAssetPasswordParent -Password $unmatchedPassword -MatchedAssets @($MatchedAssets)
+                        if (-not $ParentAsset) {
+                            $ManualLog = New-ITGlueFlexibleAssetPasswordManualAction -Password $unmatchedPassword -MatchedAssets @($MatchedAssets) -CompanyName $company.CompanyName
+                            $ManualLog.Notes = 'This field requires standalone passwords, but its migrated parent asset could not be resolved.'
+                            $ManualLog.Action = 'Retrieve the parent asset, then create this password with its OTP seed attached to that asset'
+                            $null = $ManualActions.Add($ManualLog)
+                            Write-Warning "$($ManualLog.Document_Name): $($ManualLog.Notes)"
+                            continue
+                        }
+                        $ParentItemID = $ParentAsset.HuduID
+                        $CreateStandalonePassword = $true
+                    }
 		    
                     if ($($unmatchedPassword.ITGObject.attributes."resource-id")) {
 						
                         if ($unmatchedPassword.ITGObject.attributes."resource-type" -eq "flexible-asset-traits") {
                             # Check if it has already migrated with Assets
-                            $FoundItem = $MatchedAssetPasswords | Where-Object { $_.ITGID -eq $($unmatchedPassword.ITGID) }
-                            if (!$FoundItem) {
-                                Write-Host "Could not find password field on asset. ParentID: $($unmatchedPassword.ITGObject.attributes.`"resource-id`")"
-                                $FoundItem = $MatchedAssets | Where-Object { $_.ITGID -eq $unmatchedPassword.ITGObject.attributes."resource-id" }
-                                $ManualLog = [PSCustomObject]@{
-                                    Document_Name = $FoundItem.name
-                                    Field_Name    = $unmatchedPassword.ITGObject.attributes.name
-                                    Type          = "Asset password field"
-                                    Company_Name  = $unmatchedPassword.ITGObject."organization-name"
-                                    HuduID        = $unmatchedPassword.HuduID
-                                    Notes         = "Password from FA Field not found."
-                                    Action        = "Manually create password"
-                                    Data          = "Type: $($unmatchedPassword.ITGObject.attributes.`"resource-type`")"
-                                    Hudu_URL      = $FoundItem.HuduObject.url ?? $unmatchedPassword.HuduObject.url ?? $company.HuduCompanyObject.url
-                                    ITG_URL       = $unmatchedPassword.ITGObject.attributes."parent-url"
-                                }
+                            $FoundItem = $MatchedAssetPasswords | Where-Object { $_.ITGID -eq $($unmatchedPassword.ITGID) } | Select-Object -First 1
+                            if ($CreateStandalonePassword) {
+                                Write-Host "Creating standalone password attached to asset $ParentItemID because this field requires standalone passwords."
+                            } elseif (!$FoundItem) {
+                                $ManualLog = New-ITGlueFlexibleAssetPasswordManualAction -Password $unmatchedPassword -MatchedAssets @($MatchedAssets) -CompanyName $company.CompanyName
+                                Write-Warning "$($ManualLog.Document_Name): $($ManualLog.Notes)"
                                 $null = $ManualActions.add($ManualLog)
                             } else {
                                 Write-Host "Migrated with Asset: $($FoundItem.HuduID)"
@@ -2227,8 +2321,9 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Passwords.json")) {
                         }
                     }
 					
-                    if (!($($unmatchedPassword.ITGObject.attributes."resource-type") -eq "flexible-asset-traits")) {
+                    if ($CreateStandalonePassword) {
 
+                        $OtpManualLog = $null
                         $validated_otp = "$($unmatchedPassword.ITGObject.attributes.otp_secret)".Trim().ToUpper()
                         if ($validated_otp) {
                             $isValidBase32 = $validated_otp -match '^[A-Z2-7]+$'
@@ -2237,8 +2332,25 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Passwords.json")) {
                             $validated_otp = if ($isValidBase32 -and $lengthOK) { $validated_otp } else { $null }
 
                             if (-not ($isValidBase32 -and $lengthOK)) {
-                                Write-Warning "Invalid OTP secret for $($unmatchedPassword.ITGObject.attributes.name): $($unmatchedPassword.ITGObject.attributes.otp_secret)... valid base32? $isValidBase32 length ok? $lengthOK (min / max is 16 / 10000 chars)"
+                                Write-Warning "Invalid OTP secret for $($unmatchedPassword.ITGObject.attributes.name); expected 16 to 10000 Base32 characters."
                             }                            
+                        }
+
+                        if ((Test-ITGluePasswordHasOtp $unmatchedPassword.ITGObject) -and -not $validated_otp) {
+                            $OtpManualLog = [pscustomobject]@{
+                                Document_Name = $unmatchedPassword.Name
+                                Type = 'Password - TOTP'
+                                Company_Name = $company.CompanyName
+                                Field_Name = 'OTP secret'
+                                HuduID = ''
+                                Notes = 'IT Glue reports TOTP, but neither the API nor CSV supplied a valid OTP seed.'
+                                Action = 'Export a fresh passwords CSV and add the OTP seed to this Hudu password'
+                                Data = "IT Glue password ID: $($unmatchedPassword.ITGID)"
+                                Hudu_URL = $company.HuduCompanyObject.url
+                                ITG_URL = $unmatchedPassword.ITGObject.attributes.'resource-url'
+                            }
+                            $null = $ManualActions.Add($OtpManualLog)
+                            Write-Warning "TOTP seed unavailable for $($unmatchedPassword.Name); the password will be created and TOTP requires manual completion."
                         }
 
 
@@ -2283,6 +2395,11 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Passwords.json")) {
                             }
                         }
                         $HuduNewPassword = (New-HuduPassword @PasswordSplat).asset_password 
+                        if (-not $HuduNewPassword.id) { throw "Hudu returned no password for IT Glue password $($unmatchedPassword.ITGID)." }
+                        if ($OtpManualLog) {
+                            $OtpManualLog.HuduID = $HuduNewPassword.id
+                            $OtpManualLog.Hudu_URL = $HuduNewPassword.url
+                        }
                         if ($RelatedWebsiteID -and $HuduNewPassword.id) {
                             try {
                                 $WebsitePasswordRelation = New-HuduRelation -FromableType 'Website' -FromableID $RelatedWebsiteID -ToableType 'AssetPassword' -ToableID $HuduNewPassword.id -Description 'Imported IT Glue domain password'
@@ -2310,6 +2427,12 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Passwords.json")) {
                         $unmatchedPassword.HuduID = $HuduNewPassword.id
                         $unmatchedPassword."HuduObject" = $HuduNewPassword
                         $unmatchedPassword.Imported = "Created-By-Script"
+                        foreach ($fieldPassword in @($MatchedAssetPasswords | Where-Object { $_.ITGID -eq $unmatchedPassword.ITGID -and (Get-ITGluePasswordProperty $_ 'Destination') -eq 'Standalone password' })) {
+                            $fieldPassword.HuduID = $HuduNewPassword.id
+                            $fieldPassword.Matched = $true
+                            $fieldPassword.Imported = 'Created-By-Script'
+                            $fieldPassword | Add-Member -NotePropertyName HuduObject -NotePropertyValue $HuduNewPassword -Force
+                        }
                         $ImportsMigrated = $ImportsMigrated + 1
                         Write-host "$($HuduNewPassword.Name) Has been created in Hudu"
                         
@@ -2320,16 +2443,16 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Passwords.json")) {
 
 
     } else {
-        if ($UnmappedPasswordCount -eq 0) {
+        if ($ImportPasswords -eq $true) {
             Write-Host "All Passwords matched, no migration required" -foregroundcolor green
         } else {
-            Write-Host "Warning Import passwords is set to disabled so the above unmatched passwords will not have data migrated" -foregroundcolor red
-            Write-TimedMessage -Timeout 3 -Message "Press any key to continue or CTRL+C to quit"  -DefaultResponse "continue wrap-up of passwords, please."
+            Write-Host 'Ordinary password import is disabled; no routed flexible asset passwords require migration.' -ForegroundColor Yellow
         }
     }
 
     # Save the results to resume from if needed
     $MatchedPasswords | ConvertTo-Json -depth 100 | Out-File "$MigrationLogs\Passwords.json"
+    $MatchedAssetPasswords | ConvertTo-Json -depth 100 | Out-File "$MigrationLogs\AssetPasswords.json"
     
     $PasswordLabelTypeCache = @{}
     $PasswordLabelRequests = @()
@@ -2450,6 +2573,7 @@ if ($true -eq ($shouldRunVaultJob ?? $false)){
 }
 
 . "$PSScriptRoot\Public\Jobs\Write-PublicITGlueArticlesReport.ps1"
+. "$PSScriptRoot\Public\Jobs\Write-ITGlueAccessReport.ps1" -MigrationLogsPath $MigrationLogs -ApiEndpoint $ITGAPIEndpoint -ApiKey $ITGKey -HuduBaseUrl $HuduBaseDomain -ITGlueBaseUrl $ITGURL
 
 ############################### End ###############################
 

@@ -270,6 +270,24 @@ Offline preparation/recovery checks: `pwsh -NoProfile -File tests/ArticleContent
 
 # Advanced / Other Use Cases
 
+## ITGlue access restrictions report
+
+Wrap-up creates or updates the global Hudu article **ITGlue Access Restrictions Report**, alongside the public articles report. It lists restricted items, their explicit user/group allowlists, source and destination links, an index of items by user/group, user roles, group members, and group organization access. This reports ITGlue resource restrictions; it does not apply permissions in Hudu or describe sign-in conditional access policies.
+
+Access metadata is included in existing item list/show requests and retained in migration JSON and relation preloads. The only added ITGlue requests are paginated reads of `/users` and `/groups?include=users,organizations`. Their normalized results are cached in `ITGlueAccessDirectory.json` in the current run's migration logs; successful cached directories are reused on resume. The same folder contains `ITGlueAccessReport.html` and `ITGlueAccessReport.json`, including when Hudu article publication fails. Report artifacts contain item metadata and access identities, without password values, notes, or document bodies.
+
+The report matches `group-resource-accesses` relationship pointers to the corresponding included `resource-accesses` records. Successfully migrated embedded passwords link to their parent Hudu asset, labeled **Hudu asset (password field)**. The report job can also reuse saved migration mappings and completed relation preloads outside the original session. Use `-LocalOnly` to skip Hudu article publication and `-ReportOutputPath 'C:\path\review'` to save a separate copy for review.
+
+Coverage follows the items retrieved for the migration: passwords, flexible assets, configurations, contacts, locations, documents, and optional password folders/checklists. Missing restriction flags and unavailable allowlists are reported explicitly, including older saved runs. Document folders are not currently fetched, document allowlists may be unavailable, and inherited permissions are not calculated. Administrators have global ITGlue access even when absent from item allowlists. Group organization membership and users' `all-organizations` flags provide context rather than a complete effective-access calculation. See the [ITGlue API documentation](https://api.itglue.com/developer/) for resource-access semantics.
+
+Flexible asset list pages retry transient ITGlue failures. A failed page stops collection before incomplete results can be cached. Embedded-password warnings identify the parent asset from its `parent-url`; the password's `resource-id` identifies the trait, not the asset. If an earlier run omitted a page, resuming its saved `AssetLayouts.json`/`Assets.json` will reuse that incomplete data. Start a fresh test from your restored Hudu snapshot to retrieve those assets again.
+
+Embedded password fields are checked for TOTP across all assets in migration scope before Hudu layout fields are created. If any asset has `otp-enabled` or a nonempty `otp_secret` in a field, that field is omitted from the Hudu layout. Every password using that field across the layout, including passwords without TOTP, is created as a standalone Hudu password attached to its own parent asset using `passwordable_type=Asset` and `passwordable_id`. Other password fields continue to use Hudu password fields. If password metadata cannot be retrieved, the affected field is also omitted and its passwords migrate as standalone passwords. The saved source field mapping retains this routing decision for asset preparation and resume.
+
+Passwords routed out of flexible asset fields remain part of flexible asset import: when `ImportFlexibleAssets` is enabled, they migrate even if `ImportPasswords` is disabled. That setting still controls ordinary password import. A cached fallback record without a password value or CSV row is fetched again by ID before creation; an unsuccessful detail request cannot be treated as a confirmed empty or vaulted password. Any previously merged OTP seed and enabled flag are retained.
+
+Keep a current `passwords.csv` export for OTP seeds. The ITGlue password API tested on December 17, 2026 returned `otp-enabled: true` but omitted `otp_secret`, including with `show_password=true`. The migration preserves API seeds if supplied and otherwise uses CSV seeds. Missing or invalid seeds produce a manual action linked to the created Hudu password. Start a fresh migration from your restored Hudu snapshot to apply this routing to fields from an earlier migration; resuming saved asset results does not clear an existing password field.
+
 ## 1. Scoped Migrations - 
 
 For scoped migrations, you can either set $ScopedMigration=2 in your environment file or elect for a scoped migration in the initialization questions. It's the final question before things kick off. 

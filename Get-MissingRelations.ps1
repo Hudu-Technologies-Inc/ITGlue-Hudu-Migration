@@ -80,7 +80,7 @@ foreach ($DiagnosticFileName in @('unknown-relation-types.json', 'unresolved-rel
 if ($null -eq $FreshITGAssets) {
     $FreshITGAssets = Get-ITGlueRelationSourceData -RelationType Assets -DisplayName 'assets' -ItgObjects @($MatchedAssets) -FetchItem {
         param($Item)
-        Get-ITGlueFlexibleAssets -id $Item.ITGObject.id -include related_items
+        Get-ITGlueFlexibleAssets -id $Item.ITGObject.id -include 'related_items,user_resource_accesses,group_resource_accesses'
     }
 }
 $RelatedAssets = $RelatedAssets ?? $($FreshITGAssets | Where-Object { Test-ITGlueResponseHasRelationData -Response $_ })
@@ -88,7 +88,7 @@ $RelatedAssets = $RelatedAssets ?? $($FreshITGAssets | Where-Object { Test-ITGlu
 if ($null -eq $FreshConfigurations) {
     $FreshConfigurations = Get-ITGlueRelationSourceData -RelationType Configs -DisplayName 'configs' -ItgObjects @($MatchedConfigurations) -FetchItem {
         param($Item)
-        Get-ITGlueConfigurations -id $Item.ITGObject.id -include related_items
+        Get-ITGlueConfigurations -id $Item.ITGObject.id -include 'related_items,user_resource_accesses,group_resource_accesses'
     }
 }
 $RelatedConfigurations = $RelatedConfigurations ?? $($FreshConfigurations | Where-Object { Test-ITGlueResponseHasRelationData -Response $_ })
@@ -96,7 +96,7 @@ $RelatedConfigurations = $RelatedConfigurations ?? $($FreshConfigurations | Wher
 if ($null -eq $FreshPasswords) {
     $FreshPasswords = Get-ITGlueRelationSourceData -RelationType Passwords -DisplayName 'passwords' -ItgObjects @($MatchedPasswords) -FetchItem {
         param($Item)
-        Get-ITGluePasswordsWithRetry -id $Item.ITGObject.id -include related_items
+        Get-ITGluePasswordsWithRetry -id $Item.ITGObject.id -include 'related_items,user_resource_accesses,group_resource_accesses'
     }
 }
 $RelatedPasswords = $RelatedPasswords ?? $($FreshPasswords | Where-Object { Test-ITGlueResponseHasRelationData -Response $_ })
@@ -104,7 +104,7 @@ $RelatedPasswords = $RelatedPasswords ?? $($FreshPasswords | Where-Object { Test
 if ($null -eq $FreshContacts) {
     $FreshContacts = Get-ITGlueRelationSourceData -RelationType Contacts -DisplayName 'contacts' -ItgObjects @($MatchedContacts) -FetchItem {
         param($Item)
-        Get-ITGlueContacts -id $Item.ITGObject.id -include related_items
+        Get-ITGlueContacts -id $Item.ITGObject.id -include 'related_items,user_resource_accesses,group_resource_accesses'
     }
 }
 $RelatedContacts = $RelatedContacts ?? $($FreshContacts | Where-Object { Test-ITGlueResponseHasRelationData -Response $_ })
@@ -112,7 +112,7 @@ $RelatedContacts = $RelatedContacts ?? $($FreshContacts | Where-Object { Test-IT
 if ($null -eq $FreshLocations) {
     $FreshLocations = Get-ITGlueRelationSourceData -RelationType Locations -DisplayName 'locations' -ItgObjects @($MatchedLocations) -FetchItem {
         param($Item)
-        Get-ITGlueLocations -id $Item.ITGObject.id -include related_items
+        Get-ITGlueLocations -id $Item.ITGObject.id -include 'related_items,user_resource_accesses,group_resource_accesses'
     }
 }
 $RelatedLocations = $RelatedLocations ?? $($FreshLocations | Where-Object { Test-ITGlueResponseHasRelationData -Response $_ })

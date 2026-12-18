@@ -444,7 +444,8 @@ function Test-ITGlueResponseHasRelationData {
         return $false
     }
 
-    if (@($Response.included).Count -gt 0) {
+    # Access includes are report metadata, not Hudu related items.
+    if (@($Response.included | Where-Object { $_ -and $_.type -notmatch '^(users|groups|(?:user[-_]|group[-_])?resource[-_]accesses)$' }).Count -gt 0) {
         return $true
     }
 
@@ -536,6 +537,7 @@ function Get-HuduRelationObject {
         Write-Host "Determining Hudu objects for source $AssetType / ITGID: $($ITGlueSourceObject.data.id)" -ForegroundColor Cyan
 
         foreach ($LinkedITGlueObject in @($ITGlueSourceObject.included) + @($ITGlueSourceObject.data.relationships.'related-items'.data)) {
+            if ($LinkedITGlueObject.type -match '^(users|groups|(?:user[-_]|group[-_])?resource[-_]accesses)$') { continue }
             if (Test-ITGlueRelationPointerOnly -ITGlueRelationObject $LinkedITGlueObject) { continue }
 
             $LinkedReference = Resolve-ITGlueRelationReference -ITGlueRelationObject $LinkedITGlueObject
@@ -842,16 +844,16 @@ function Get-PreloadedRelationData {
 
             switch ($RelationType) {
                 'Assets' {
-                    Get-ITGlueFlexibleAssets -id $object.ITGObject.id -include related_items
+                    Get-ITGlueFlexibleAssets -id $object.ITGObject.id -include 'related_items,user_resource_accesses,group_resource_accesses'
                 }
                 'Configs' {
-                    Get-ITGlueConfigurations -id $object.ITGObject.id -include related_items
+                    Get-ITGlueConfigurations -id $object.ITGObject.id -include 'related_items,user_resource_accesses,group_resource_accesses'
                 }
                 'Locations' {
-                    Get-ITGlueLocations -id $object.ITGObject.id -include related_items
+                    Get-ITGlueLocations -id $object.ITGObject.id -include 'related_items,user_resource_accesses,group_resource_accesses'
                 }
                 'Contacts' {
-                    Get-ITGlueContacts -id $object.ITGObject.id -include related_items
+                    Get-ITGlueContacts -id $object.ITGObject.id -include 'related_items,user_resource_accesses,group_resource_accesses'
                 }
                 'Articles' {
                     $ArticleLookup = Get-ArticleLookupInfo -Article $object
@@ -860,7 +862,7 @@ function Get-PreloadedRelationData {
                     }
                 }
                 'Passwords' {
-                    Get-ITGluePasswordsWithRetry -id $object.ITGObject.id -include related_items
+                    Get-ITGluePasswordsWithRetry -id $object.ITGObject.id -include 'related_items,user_resource_accesses,group_resource_accesses'
                 }
                 'Procedures' {
                     Write-Warning "Procedure relation preloading is not available through the ITGlue API key endpoints used by this migration."

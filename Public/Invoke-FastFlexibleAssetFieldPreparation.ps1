@@ -61,11 +61,11 @@ function Invoke-FastFlexibleAssetFieldPreparation {
         }
     }
 
-    $passwordValueMap = @{}
+    $passwordExportMap = @{}
     foreach ($passwordRow in @($ITGPasswordsRaw | Where-Object { $_ })) {
         $key = [string]$passwordRow.id
-        if (-not [string]::IsNullOrWhiteSpace($key) -and -not $passwordValueMap.ContainsKey($key)) {
-            $passwordValueMap[$key] = $passwordRow.password
+        if (-not [string]::IsNullOrWhiteSpace($key) -and -not $passwordExportMap.ContainsKey($key)) {
+            $passwordExportMap[$key] = Copy-HuduNumberProperties $passwordRow
         }
     }
 
@@ -75,6 +75,7 @@ function Invoke-FastFlexibleAssetFieldPreparation {
     $locationMap = New-FlexLookupMap -Items $MatchedLocations
     $assetMap = New-FlexLookupMap -Items $MatchedAssets
     $itGluePasswordRetryHelperPath = Join-Path $PSScriptRoot 'Get-ITGluePasswordWithRetry.ps1'
+    $passwordMigrationHelperPath = Join-Path $PSScriptRoot 'Get-ITGluePasswordMigrationData.ps1'
     . $itGluePasswordRetryHelperPath
     $itGluePasswordRequestGate = Get-ITGluePasswordRequestGate
 
@@ -84,7 +85,7 @@ function Invoke-FastFlexibleAssetFieldPreparation {
     $Assets | ForEach-Object -Parallel {
         $UpdateAsset = $_
         $fieldMap = $using:fieldMap
-        $passwordValueMap = $using:passwordValueMap
+        $passwordExportMap = $using:passwordExportMap
         $contactMap = $using:contactMap
         $configurationMap = $using:configurationMap
         $websiteMap = $using:websiteMap
@@ -97,6 +98,7 @@ function Invoke-FastFlexibleAssetFieldPreparation {
         $itGluePasswordRetryHelperPath = $using:itGluePasswordRetryHelperPath
         $itGluePasswordRequestGate = $using:itGluePasswordRequestGate
         . $using:numberHelperPath
+        . $using:passwordMigrationHelperPath
         $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
 
         if (-not (Get-Command -Name Get-ITGluePasswordsWithRetry -ErrorAction SilentlyContinue) -and
@@ -315,29 +317,6 @@ function Invoke-FastFlexibleAssetFieldPreparation {
                             }
                         }
                     } elseif ($field.FieldType -eq 'Password') {
-                        $PasswordIds = @(
-                            $ITGValues
-                            $ITGValues.values
-                        ) | ForEach-Object {
-                            if ($null -ne $_) {
-                                $candidate = if ($_.PSObject.Properties['id']) {
-                                    $_.id
-                                } elseif ($_.PSObject.Properties['resource-id']) {
-                                    $_.'resource-id'
-                                } elseif ($_.PSObject.Properties['resource_id']) {
-                                    $_.'resource_id'
-                                } elseif ($_ -is [string] -or $_.GetType().IsValueType) {
-                                    $_
-                                } else {
-                                    $null
-                                }
-
-                                if (-not [string]::IsNullOrWhiteSpace([string]$candidate)) {
-                                    [string]$candidate
-                                }
-                            }
-                        } | Select-Object -Unique
-
                         if (-not [string]::IsNullOrWhiteSpace($itgKey) -and -not [string]::IsNullOrWhiteSpace($itgApiEndpoint)) {
                             Import-Module ITGlueAPIv2 -ErrorAction SilentlyContinue
                             if (Get-Command -Name Add-ITGlueBaseURI -ErrorAction SilentlyContinue) {
@@ -348,23 +327,15 @@ function Invoke-FastFlexibleAssetFieldPreparation {
                             }
                         }
 
+                        # Read every password before populating the field: the last
+                        # password may require moving the whole field to standalone.
+                        $passwordPlan = Get-ITGlueEmbeddedPasswordFieldPlan -Value $ITGValues -Asset $UpdateAsset -FieldName $field.FieldName -PasswordExportMap $passwordExportMap -RequestGate $itGluePasswordRequestGate -ForceStandalone:((Get-ITGluePasswordProperty $field 'PasswordDestination') -eq 'Standalone password')
+                        foreach ($message in $passwordPlan.Messages) { $null = $messages.Add($message) }
                         $PasswordFieldWasSet = $false
-                        foreach ($PasswordId in $PasswordIds) {
-                            $PasswordId = [string]$PasswordId
-                            if ([string]::IsNullOrWhiteSpace($PasswordId)) { continue }
-
-                            $ITGPassword = $null
-                            $ITGPasswordValue = $passwordValueMap[$PasswordId]
-                            $MigratedPasswordStatus = 'Skipped'
-
-                            try {
-                                $ITGPassword = (Get-ITGluePasswordsWithRetry -id $PasswordId -include related_items -RequestGate $itGluePasswordRequestGate).data
-                                if (-not $ITGPasswordValue -and $ITGPassword) {
-                                    $ITGPasswordValue = $passwordValueMap[[string]$ITGPassword.id]
-                                }
-                            } catch {
-                                $null = $messages.Add("Could not fetch IT Glue password metadata for embedded password $PasswordId in '$($UpdateAsset.Name)': $($_.Exception.Message)")
-                            }
+                        foreach ($ITGPassword in $passwordPlan.Passwords) {
+                            $PasswordId = [string]$ITGPassword.id
+                            $ITGPasswordValue = Get-ITGluePasswordProperty $ITGPassword.attributes 'password'
+                            $MigratedPasswordStatus = if ($passwordPlan.UseStandalonePasswords) { 'Pending standalone' } else { 'Skipped' }
 
                             $PasswordName = if ($ITGPassword -and $ITGPassword.attributes.name) {
                                 $ITGPassword.attributes.name
@@ -378,7 +349,7 @@ function Invoke-FastFlexibleAssetFieldPreparation {
                             }
                             $PasswordResourceUrl = [string]$PasswordResourceUrl
 
-                            if ($ITGPasswordValue) {
+                            if ($ITGPasswordValue -and -not $passwordPlan.UseStandalonePasswords) {
                                 try {
                                     if (-not $PasswordFieldWasSet) {
                                         $AssetFields["$($field.HuduParsedName)"] = $ITGPasswordValue
@@ -423,8 +394,10 @@ function Invoke-FastFlexibleAssetFieldPreparation {
                                 $MigratedPassword = [PSCustomObject]@{
                                     Name      = $PasswordName
                                     ITGID     = $ITGPassword.id ?? $PasswordId
-                                    HuduID    = $UpdateAsset.HuduID
-                                    Matched   = $true
+                                    HuduID    = if ($passwordPlan.UseStandalonePasswords) { '' } else { $UpdateAsset.HuduID }
+                                    ParentHuduID = $UpdateAsset.HuduID
+                                    Destination = if ($passwordPlan.UseStandalonePasswords) { 'Standalone password' } else { 'Asset password field' }
+                                    Matched   = -not $passwordPlan.UseStandalonePasswords
                                     ITGObject = $ITGPassword ?? [pscustomobject]@{
                                         id         = $PasswordId
                                         attributes = [pscustomobject]@{

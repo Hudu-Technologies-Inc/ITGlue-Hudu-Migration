@@ -578,6 +578,9 @@ function Confirm-ITGlueExportPasswordCsv {
 . $PSScriptRoot\Public\NetworkInformation.ps1 # Network and IP Parsing Helpers
 . $PSScriptRoot\Public\PreFlightTests.ps1 # Pre-flight checks and validations before migration
 . $PSScriptRoot\Public\Get-ITGluePasswordWithRetry.ps1 # ITGlue password request retry/backoff helper
+. $PSScriptRoot\Public\Get-ITGluePasswordMigrationData.ps1 # Preserve embedded password OTP data and choose destinations
+. $PSScriptRoot\Public\New-ITGlueFlexibleAssetPasswordManualAction.ps1 # Resolve embedded password parent assets for diagnostics
+. $PSScriptRoot\Public\ITGlueAccessReport.ps1 # Read-only restriction snapshots and access report helpers
 . $PSScriptRoot\Public\Resolve-ITGlueDocumentImage.ps1 # Recover missing exported document images through the read-only API
 . $PSScriptRoot\Public\ReplaceAttachmentLinks.ps1 # replacement of various attachment link references
 . $PSScriptRoot\Public\Get-PreloadedRelationData.ps1 # Background ITGlue relation metadata preload helpers
