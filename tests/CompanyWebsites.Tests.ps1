@@ -54,6 +54,13 @@ foreach ($case in @(
     Assert-CompanyWebsite ($selectedUrl -eq $case.Expected) "Unexpected company website choice for $($case.Name): $selectedUrl."
 }
 
+$conflictingOwners = Get-HuduCompanyITGlueWebsiteAddresses -CompanyMappings @(@{ITGID=1;HuduID=10}, @{ITGID=1;HuduID=11}) `
+    -WebsiteMappings @(@{ITGID=55;ITGObject=@{id=55;attributes=@{name='example.com';'organization-id'=1}}}) -SuffixRules $rules
+Assert-CompanyWebsite ($conflictingOwners.Count -eq 0) 'Conflicting organization mappings were used to establish ITGlue ownership.'
+$missingOwnership = Get-HuduCompanyITGlueWebsiteAddresses -CompanyMappings @(@{ITGID=1;HuduID=10}) `
+    -WebsiteMappings @(@{ITGID=55;Name='example.com';HuduObject=@{id=555;company_id=10;name='example.com'}}) -SuffixRules $rules
+Assert-CompanyWebsite ($missingOwnership.Count -eq 0) 'Hudu ownership or a mapping display name was accepted as ITGlue ownership.'
+
 $mainSource = Get-Content -LiteralPath "$repoRoot/ITGlue-Hudu-Migration.ps1" -Raw
 $start = $mainSource.IndexOf("`$null = Start-MigrationJob -Name 'Company Websites'")
 $end = $mainSource.IndexOf('############################### Configurations ###############################', $start)
@@ -72,7 +79,9 @@ function Invoke-CompanyWebsiteFixture {
         @(6,'Existing','HTTP://WWW.Existing.COM./about?x=1#top'), @(7,'New Website','newwebsite.co.uk/about'),
         @(8,'Outside Owner','https://newwebsite.co.uk'), @(9,'Outside Blank',''), @(10,'Empty',''), @(11,'Invalid','n/a'),
         @(12,'Invalid Sites',''), @(13,'Fill Failure',''), @(14,'Create Failure','https://createfailure.com'),
-        @(15,'Fresh Homepage','https://current.com'), @(16,'Created On Prior Run','https://alreadycreated.com'), @(17,'Archived Only','')
+        @(15,'Fresh Homepage','https://current.com'), @(16,'Created On Prior Run','https://alreadycreated.com'), @(17,'Archived Only',''),
+        @(18,'Hudu Only',''), @(19,'Wrong ITGlue Owner',''), @(20,'Source Alias',''),
+        @(21,'Existing Archived Website','https://archivedexisting.com'), @(22,'No Invented Apex','')
     )) {
         $remoteCompanies[[string]$spec[0]] = [pscustomobject]@{id=$spec[0];name=$spec[1];website=$spec[2];url="/c/$($spec[0])";notes='NEVER-DISCLOSE-NOTES'}
     }
@@ -82,13 +91,29 @@ function Invoke-CompanyWebsiteFixture {
         @(3,'https://www.rootuk.co.uk'), @(3,'https://portal.rootuk.co.uk'), @(4,'https://tied.com'), @(4,'https://tied.net'),
         @(5,'https://mail.portals.com'), @(5,'https://portal.portals.com'), @(6,'https://existing.com'), @(8,'https://newwebsite.co.uk'),
         @(9,'https://outside.com'), @(12,'https://user:NEVER-DISCLOSE-PASSWORD@example.com'), @(12,'https://xn--a.com'), @(13,'https://fillfailure.com'),
-        @(15,'https://current.com'), @(16,'https://alreadycreated.com')
+        @(15,'https://current.com'), @(16,'https://alreadycreated.com'), @(18,'https://huduonly.com'),
+        @(19,'https://wrongowner.com'), @(20,'https://sourcealias.com'), @(22,'https://sourceparent.com')
     )) {
         $remoteWebsites.Add([pscustomobject]@{id=(100 + $remoteWebsites.Count);company_id=$spec[0];name=$spec[1];archived_at=$null})
     }
     $remoteWebsites.Add([pscustomobject]@{id=999;company_id=17;name='https://archived.com';archived_at='2026-01-01'})
+    $remoteWebsites.Add([pscustomobject]@{id=1000;company_id=21;name='https://www.archivedexisting.com';archived_at='2026-01-01'})
+    $MatchedWebsites = @(
+        foreach ($website in $remoteWebsites) {
+            if ($website.company_id -in 18,21) { continue }
+            $sourceOwner = $website.company_id + 100
+            $sourceName = $website.name
+            if ($website.company_id -eq 19) { $sourceOwner = 108 }
+            if ($website.company_id -eq 20) { $sourceName = 'https://www.sourcealias.com' }
+            if ($website.company_id -eq 22) { $sourceName = 'https://portal.sourceparent.com' }
+            [pscustomobject]@{
+                ITGID=($website.id + 10000); HuduID=$website.id; Matched=$true; Name=$website.name
+                ITGObject=@{id=($website.id + 10000);attributes=@{name=$sourceName;'organization-id'=$sourceOwner}}
+            }
+        }
+    )
     $MatchedCompanies = @(
-        foreach ($id in @(1,2,3,4,5,6,7,10,11,12,13,14,15,16,17,99)) {
+        foreach ($id in @(1,2,3,4,5,6,7,10,11,12,13,14,15,16,17,18,19,20,21,22,99)) {
             [pscustomobject]@{ITGID=($id + 100);HuduID=$id;Matched=$true;CompanyName="Source $id";HuduCompanyObject=@{id=$id;website='https://stale-saved.com'};ITGCompanyObject=@{attributes=@{'resource-url'="https://fixture.itglue.test/$id"}}}
         }
         # A merged source company shares the destination, while an unmatched
@@ -157,7 +182,9 @@ function Invoke-CompanyWebsiteFixture {
     Assert-CompanyWebsite ($remoteCompanies['6'].website -ceq 'HTTP://WWW.Existing.COM./about?x=1#top' -and $remoteCompanies['15'].website -eq 'https://current.com') 'An existing or newly entered company homepage was overwritten.'
     Assert-CompanyWebsite ($remoteCompanies['8'].website -eq 'https://newwebsite.co.uk' -and $remoteCompanies['9'].website -eq '' -and @($calls | Where-Object Id -in @(8,9,99)).Count -eq 0) 'A company outside scope or absent from current Hudu data was changed.'
     Assert-CompanyWebsite ($remoteCompanies['4'].website -eq '' -and $remoteCompanies['5'].website -eq '' -and $remoteCompanies['11'].website -eq 'n/a') 'Ambiguous domains, multiple subdomains, or an invalid existing field were changed.'
-    Assert-CompanyWebsite (@($calls | Where-Object { $_.Action -eq 'New' -and $_.Id -in @(6,15,16) }).Count -eq 0) 'Hostname equivalence or a resumed website caused duplicate creation.'
+    Assert-CompanyWebsite ($remoteCompanies['18'].website -eq '' -and $remoteCompanies['19'].website -eq '' -and @($calls | Where-Object { $_.Action -eq 'Set' -and $_.Id -in 18,19 }).Count -eq 0) 'A Hudu-only website or a domain owned by another ITGlue organization was used as a homepage.'
+    Assert-CompanyWebsite ($remoteCompanies['20'].website -eq 'https://www.sourcealias.com' -and $remoteCompanies['22'].website -eq '') 'A homepage URL was synthesized from a Hudu alias or an unrecorded parent domain.'
+    Assert-CompanyWebsite (@($calls | Where-Object { $_.Action -eq 'New' -and $_.Id -in @(6,15,16,21) }).Count -eq 0) 'An existing, archived, or resumed website caused duplicate creation.'
     Assert-CompanyWebsite (@($CompanyWebsiteSyncResults | Where-Object CompanyID -eq 2).Count -eq 1 -and @($MatchedCompanies | Where-Object HuduID -eq 2 | Where-Object { $_.HuduCompanyObject.website -eq 'https://acme.com' }).Count -eq 2) 'Merged companies were processed twice or their mappings were not refreshed.'
     Assert-CompanyWebsite (($MatchedCompanies | Where-Object HuduID -eq 15).HuduCompanyObject.website -eq 'https://current.com') 'A saved company object was retained in place of current Hudu data.'
     $savedCompanies = @(Get-Content -LiteralPath (Join-Path $Path 'Companies.json') -Raw | ConvertFrom-Json -Depth 30)
@@ -165,9 +192,15 @@ function Invoke-CompanyWebsiteFixture {
     $audit = Get-Content -LiteralPath (Join-Path $Path 'CompanyWebsiteSync.json') -Raw
     $auditRows = @($audit | ConvertFrom-Json -Depth 20)
     $manual = Get-Content -LiteralPath (Join-Path $Path 'ManualActions.json') -Raw
-    Assert-CompanyWebsite ($auditRows.Count -eq 16 -and ($audit + $manual) -notmatch 'NEVER-DISCLOSE|stale-saved') 'The audit lost scoped results or exposed company notes, credentials, or stale URLs.'
+    Assert-CompanyWebsite ($auditRows.Count -eq 21 -and ($audit + $manual) -notmatch 'NEVER-DISCLOSE|stale-saved') 'The audit lost scoped results or exposed company notes, credentials, or stale URLs.'
+    foreach ($filled in ($auditRows | Where-Object Status -eq UpdatedCompany)) {
+        $sourceMapping = $MatchedWebsites | Where-Object ITGID -eq $filled.ITGlueDomainID | Select-Object -First 1
+        $sourceAddress = ConvertTo-HuduCompanyWebsiteAddress -Value $sourceMapping.ITGObject.attributes.name -SuffixRules $rules
+        Assert-CompanyWebsite ($sourceAddress.Url -eq $filled.Website -and $sourceMapping.ITGObject.attributes.'organization-id' -eq $filled.ITGlueOrganizationID -and
+            @($MatchedCompanies | Where-Object { $_.ITGID -eq $filled.ITGlueOrganizationID -and $_.HuduID -eq $filled.CompanyID }).Count -gt 0) 'A filled homepage cannot be traced to a domain owned by its mapped ITGlue organization.'
+    }
     Assert-CompanyWebsite (@($ManualActions | Where-Object { (Get-HuduCompanyProperty $_ 'ManualActionKey') -eq 'CompanyWebsiteSync:2' }).Count -eq 0 -and @($ManualActions | Where-Object Type -eq Unrelated).Count -eq 1) 'Old review actions were retained or unrelated manual actions were removed.'
-    foreach ($id in @(4,5,11,12,99)) {
+    foreach ($id in @(4,5,11,12,18,19,22,99)) {
         Assert-CompanyWebsite (@($ManualActions | Where-Object { (Get-HuduCompanyProperty $_ 'ManualActionKey') -eq "CompanyWebsiteSync:$id" }).Count -eq 1) "A review or failure was not recorded for company $id."
     }
     if ($ImportEnabled) {

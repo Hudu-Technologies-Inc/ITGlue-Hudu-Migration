@@ -670,7 +670,7 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Websites.json")) {
 		
 $null = Start-MigrationJob -Name 'Company Websites'
 try {
-    . "$PSScriptRoot\Public\Jobs\Sync-CompanyWebsites.ps1" -MigrationLogsPath $MigrationLogs -CompanyMappings @($CompaniesToMigrate) -CreateMissingWebsites:($ImportDomains -eq $true) -DisableWebsiteMonitoring:($DisableWebsiteMonitoring -eq $true)
+    . "$PSScriptRoot\Public\Jobs\Sync-CompanyWebsites.ps1" -MigrationLogsPath $MigrationLogs -CompanyMappings @($CompaniesToMigrate) -WebsiteMappings @($MatchedWebsites) -CreateMissingWebsites:($ImportDomains -eq $true) -DisableWebsiteMonitoring:($DisableWebsiteMonitoring -eq $true)
     $MatchedCompanies | ConvertTo-Json -Depth 100 | Out-File "$MigrationLogs\Companies.json" -Encoding utf8
 } finally {
     $null = Complete-MigrationJob -Name 'Company Websites' -CompletedAt (Get-Date)

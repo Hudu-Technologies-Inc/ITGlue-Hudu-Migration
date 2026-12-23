@@ -2,6 +2,7 @@
 param(
     [Parameter(Mandatory)][string]$MigrationLogsPath,
     [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$CompanyMappings,
+    [object[]]$WebsiteMappings = @(),
     [bool]$CreateMissingWebsites = $true,
     [bool]$DisableWebsiteMonitoring = $true
 )
@@ -26,8 +27,10 @@ try {
     $companyWebsiteScopedCompanies = @(foreach ($id in $companyWebsiteScope.Keys) {
         if ($companyWebsiteCurrent.ContainsKey($id)) { $companyWebsiteCurrent[$id] }
     })
+    $companyWebsiteSuffixRules = Import-HuduWebsiteSuffixRules
+    $companyWebsiteSourceAddresses = Get-HuduCompanyITGlueWebsiteAddresses -CompanyMappings $CompanyMappings -WebsiteMappings $WebsiteMappings -SuffixRules $companyWebsiteSuffixRules
     $CompanyWebsiteSyncResults = @(Sync-HuduCompanyWebsites -Companies $companyWebsiteScopedCompanies -Websites $HuduWebsites `
-        -SuffixRules (Import-HuduWebsiteSuffixRules) -CreateMissingWebsites $CreateMissingWebsites -DisableWebsiteMonitoring $DisableWebsiteMonitoring)
+        -SuffixRules $companyWebsiteSuffixRules -ITGlueWebsiteAddressesByCompany $companyWebsiteSourceAddresses -CreateMissingWebsites $CreateMissingWebsites -DisableWebsiteMonitoring $DisableWebsiteMonitoring)
     foreach ($id in $companyWebsiteScope.Keys) {
         if (-not $companyWebsiteCurrent.ContainsKey($id)) {
             $CompanyWebsiteSyncResults += New-HuduCompanyWebsiteSyncResult -Company @{id=$id;name=(Get-HuduCompanyProperty $companyWebsiteScope[$id] 'CompanyName')} -Status Failed -Reason 'The mapped company was not returned by Hudu; its saved website was not used.'
@@ -63,7 +66,7 @@ foreach ($result in $CompanyWebsiteSyncResults) {
         Hudu_URL=(Get-HuduCompanyProperty $result.Company 'url'); ITG_URL=(Get-HuduCompanyProperty $source 'resource-url')
     })
 }
-$CompanyWebsiteSyncResults | Select-Object CompanyID, CompanyName, Status, Website, Reason, Candidates, @{Name='CreatedWebsiteID';Expression={ Get-HuduCompanyProperty $_.CreatedWebsite 'id' }} |
+$CompanyWebsiteSyncResults | Select-Object CompanyID, CompanyName, Status, Website, Reason, Candidates, ITGlueDomainID, ITGlueOrganizationID, @{Name='CreatedWebsiteID';Expression={ Get-HuduCompanyProperty $_.CreatedWebsite 'id' }} |
     ConvertTo-Json -Depth 10 -AsArray | Set-Content -LiteralPath (Join-Path $MigrationLogsPath 'CompanyWebsiteSync.json') -Encoding utf8 -ErrorAction Stop
 ConvertTo-Json -InputObject @($ManualActions) -Depth 100 | Set-Content -LiteralPath (Join-Path $MigrationLogsPath 'ManualActions.json') -Encoding utf8 -ErrorAction Stop
 Write-Host "Company websites: $(@($CompanyWebsiteSyncResults | Where-Object Status -eq UpdatedCompany).Count) homepage(s) filled; $(@($CompanyWebsiteSyncResults | Where-Object Status -eq CreatedWebsite).Count) website record(s) created; $(@($CompanyWebsiteSyncResults | Where-Object { $_.Status -in 'Review', 'Failed' }).Count) item(s) need review." -ForegroundColor Cyan

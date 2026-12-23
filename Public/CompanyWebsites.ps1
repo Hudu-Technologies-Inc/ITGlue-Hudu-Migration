@@ -130,22 +130,52 @@ function Expand-HuduCompanyWebsiteResponse {
     foreach ($entry in $Response) { (Get-HuduCompanyProperty $entry $plural) ?? (Get-HuduCompanyProperty $entry $Resource) ?? $entry }
 }
 
+function Get-HuduCompanyITGlueWebsiteAddresses {
+    param([object[]]$CompanyMappings, [object[]]$WebsiteMappings, $SuffixRules)
+    $sourceOwners = @{}
+    foreach ($mapping in $CompanyMappings) {
+        $sourceId = [string](Get-HuduCompanyProperty $mapping 'ITGID')
+        $targetId = [string](Get-HuduCompanyProperty $mapping 'HuduID')
+        if ($sourceId -notmatch '^\d+$' -or [long]$sourceId -le 0 -or $targetId -notmatch '^\d+$' -or [long]$targetId -le 0) { continue }
+        if ($sourceOwners.ContainsKey($sourceId) -and $sourceOwners[$sourceId] -ne $targetId) {
+            # Conflicting company mappings cannot establish source ownership.
+            $sourceOwners[$sourceId] = ''
+        } else { $sourceOwners[$sourceId] = $targetId }
+    }
+    $byCompany = @{}
+    foreach ($mapping in $WebsiteMappings) {
+        $source = Get-HuduCompanyProperty $mapping 'ITGObject'
+        $attributes = Get-HuduCompanyProperty $source 'attributes'
+        $ownerId = [string](Get-HuduCompanyProperty $attributes 'organization-id')
+        $domainId = [string]((Get-HuduCompanyProperty $source 'id') ?? (Get-HuduCompanyProperty $mapping 'ITGID'))
+        if ($domainId -notmatch '^\d+$' -or [long]$domainId -le 0 -or -not $sourceOwners.ContainsKey($ownerId) -or -not $sourceOwners[$ownerId]) { continue }
+        $address = ConvertTo-HuduCompanyWebsiteAddress -Value (Get-HuduCompanyProperty $attributes 'name') -SuffixRules $SuffixRules
+        if (-not $address) { continue }
+        $address | Add-Member -NotePropertyMembers @{ITGlueDomainID=$domainId;ITGlueOrganizationID=$ownerId}
+        $targetId = $sourceOwners[$ownerId]
+        if (-not $byCompany.ContainsKey($targetId)) { $byCompany[$targetId] = [Collections.Generic.List[object]]::new() }
+        $byCompany[$targetId].Add($address)
+    }
+    return $byCompany
+}
+
 function New-HuduCompanyWebsiteSyncResult {
-    param($Company, [string]$Status, [string]$Website, [string]$Reason, [string[]]$Candidates = @(), $CreatedWebsite)
+    param($Company, [string]$Status, [string]$Website, [string]$Reason, [string[]]$Candidates = @(), $CreatedWebsite, [string]$ITGlueDomainID, [string]$ITGlueOrganizationID)
     [pscustomobject]@{
         CompanyID=(Get-HuduCompanyProperty $Company 'id'); CompanyName=(Get-HuduCompanyProperty $Company 'name')
         Status=$Status; Website=$Website; Reason=$Reason; Candidates=$Candidates
+        ITGlueDomainID=$ITGlueDomainID; ITGlueOrganizationID=$ITGlueOrganizationID
         Company=$Company; CreatedWebsite=$CreatedWebsite
     }
 }
 
 function Sync-HuduCompanyWebsites {
     [CmdletBinding()]
-    param([object[]]$Companies, [object[]]$Websites, $SuffixRules, [bool]$CreateMissingWebsites = $true, [bool]$DisableWebsiteMonitoring = $true)
+    param([object[]]$Companies, [object[]]$Websites, $SuffixRules, [hashtable]$ITGlueWebsiteAddressesByCompany = @{}, [bool]$CreateMissingWebsites = $true, [bool]$DisableWebsiteMonitoring = $true)
     $byCompany = @{}
     foreach ($website in $Websites) {
         $companyId = [string](Get-HuduCompanyProperty $website 'company_id')
-        if (-not $companyId -or (Get-HuduCompanyProperty $website 'archived_at')) { continue }
+        if (-not $companyId) { continue }
         if (-not $byCompany.ContainsKey($companyId)) { $byCompany[$companyId] = [Collections.Generic.List[object]]::new() }
         $byCompany[$companyId].Add($website)
     }
@@ -154,17 +184,31 @@ function Sync-HuduCompanyWebsites {
         $id = [string](Get-HuduCompanyProperty $company 'id')
         if (-not $id -or $id -notmatch '^\d+$' -or [long]$id -le 0 -or $seen.ContainsKey($id)) { continue }
         $seen[$id] = $true
+        $activeKeys = @{}
+        $hasActiveWebsites = $false
         $addresses = @(
             foreach ($website in $byCompany[$id]) {
+                $isActive = -not (Get-HuduCompanyProperty $website 'archived_at') -and (Get-HuduCompanyProperty $website 'archived') -notin @($true, 'true')
+                if ($isActive) { $hasActiveWebsites = $true }
                 $address = ConvertTo-HuduCompanyWebsiteAddress -Value (Get-HuduCompanyProperty $website 'name') -SuffixRules $SuffixRules
-                if ($address) { $address }
+                if ($address) {
+                    if ($isActive) { $activeKeys[$address.Key] = $true }
+                    $address
+                }
             }
         )
         $currentWebsite = [string](Get-HuduCompanyProperty $company 'website')
         if ([string]::IsNullOrWhiteSpace($currentWebsite)) {
-            $selection = Select-HuduCompanyWebsite -CompanyName (Get-HuduCompanyProperty $company 'name') -Addresses $addresses
+            # A candidate must be recorded under a mapped ITGlue organization
+            # and already belong to this Hudu company. Use the source URL itself;
+            # the registrable domain is for ranking, never a synthesized URL.
+            $homepageAddresses = @(foreach ($sourceAddress in $ITGlueWebsiteAddressesByCompany[$id]) {
+                if ($activeKeys.ContainsKey($sourceAddress.Key)) { $sourceAddress }
+            })
+            $selection = Select-HuduCompanyWebsite -CompanyName (Get-HuduCompanyProperty $company 'name') -Addresses $homepageAddresses
             if (-not $selection.Selected) {
-                $status = if ($byCompany.ContainsKey($id)) { 'Review' } else { 'Unchanged' }
+                $status = if ($hasActiveWebsites) { 'Review' } else { 'Unchanged' }
+                if ($hasActiveWebsites -and $homepageAddresses.Count -eq 0) { $selection.Reason = 'No active Hudu website could be verified against this company''s ITGlue domains.' }
                 New-HuduCompanyWebsiteSyncResult -Company $company -Status $status -Reason $selection.Reason -Candidates $selection.Candidates
                 continue
             }
@@ -175,7 +219,8 @@ function Sync-HuduCompanyWebsites {
                 if ((Get-HuduCompanyProperty $updated 'id') -ne $id -or -not $savedAddress -or $savedAddress.Key -ne $selection.Selected.Key) { throw 'Hudu did not return the saved company website.' }
                 if ($company -is [Collections.IDictionary]) { $company['website'] = Get-HuduCompanyProperty $updated 'website' }
                 else { $company | Add-Member -NotePropertyName website -NotePropertyValue (Get-HuduCompanyProperty $updated 'website') -Force }
-                New-HuduCompanyWebsiteSyncResult -Company $company -Status UpdatedCompany -Website $savedAddress.Url -Reason $selection.Reason -Candidates $selection.Candidates
+                New-HuduCompanyWebsiteSyncResult -Company $company -Status UpdatedCompany -Website $savedAddress.Url -Reason $selection.Reason -Candidates $selection.Candidates `
+                    -ITGlueDomainID $selection.Selected.ITGlueDomainID -ITGlueOrganizationID $selection.Selected.ITGlueOrganizationID
             } catch { New-HuduCompanyWebsiteSyncResult -Company $company -Status Failed -Reason "Could not fill the company website: $($_.Exception.Message)" -Candidates $selection.Candidates }
             continue
         }
@@ -184,6 +229,8 @@ function Sync-HuduCompanyWebsites {
             New-HuduCompanyWebsiteSyncResult -Company $company -Status Review -Reason 'The existing company website is not a usable HTTP or HTTPS URL.'
             continue
         }
+        # Duplicate prevention uses every owned Hudu website, including archived
+        # records and sites that did not come from ITGlue.
         if (@($addresses | Where-Object Key -eq $address.Key).Count -gt 0) {
             New-HuduCompanyWebsiteSyncResult -Company $company -Status Unchanged -Website $address.Url -Reason 'The company website is already in Websites.'
             continue
