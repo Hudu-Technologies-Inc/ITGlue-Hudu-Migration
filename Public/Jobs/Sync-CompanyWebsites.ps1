@@ -15,6 +15,28 @@ foreach ($mapping in $CompanyMappings) {
     $id = [string](Get-HuduCompanyProperty $mapping 'HuduID')
     if ($id -match '^\d+$' -and [long]$id -gt 0) { $companyWebsiteScope[$id] = $mapping }
 }
+# Website enrichment is optional. Clear its older review entries on resume,
+# preserving manual actions for migration data that actually needs attention.
+$companyWebsiteExistingActions = Get-Variable -Name ManualActions -ValueOnly -ErrorAction Ignore
+$ManualActions = [Collections.ArrayList]@($companyWebsiteExistingActions | Where-Object {
+    $null -ne $_ -and (Get-HuduCompanyProperty $_ 'ManualActionKey') -notlike 'CompanyWebsiteSync:*'
+})
+$companyWebsiteManualActionsPath = Join-Path $MigrationLogsPath 'ManualActions.json'
+if (Test-Path -LiteralPath $companyWebsiteManualActionsPath -PathType Leaf) {
+    # On a cold resume the caller may not have loaded other stages' actions yet.
+    # Clean the saved snapshot independently so those actions are preserved.
+    try {
+        $companyWebsiteSavedActions = @(Get-Content -LiteralPath $companyWebsiteManualActionsPath -Raw -ErrorAction Stop | ConvertFrom-Json -Depth 100)
+        $companyWebsiteRetainedActions = @($companyWebsiteSavedActions | Where-Object {
+            $null -ne $_ -and (Get-HuduCompanyProperty $_ 'ManualActionKey') -notlike 'CompanyWebsiteSync:*'
+        })
+        if ($companyWebsiteRetainedActions.Count -ne $companyWebsiteSavedActions.Count) {
+            ConvertTo-Json -InputObject $companyWebsiteRetainedActions -Depth 100 | Set-Content -LiteralPath $companyWebsiteManualActionsPath -Encoding utf8 -ErrorAction Stop
+        }
+    } catch { Write-Warning "Could not clear older website-enrichment manual actions from the saved snapshot: $($_.Exception.Message)" }
+} else {
+    ConvertTo-Json -InputObject @($ManualActions) -Depth 100 | Set-Content -LiteralPath $companyWebsiteManualActionsPath -Encoding utf8 -ErrorAction Stop
+}
 if ($companyWebsiteScope.Count -eq 0) { return }
 
 try {
@@ -49,24 +71,9 @@ try {
     $CompanyWebsiteSyncResults = @(New-HuduCompanyWebsiteSyncResult -Company @{id=0;name='Company website reconciliation'} -Status Failed -Reason "Could not reconcile company websites: $($_.Exception.Message)")
 }
 
-# Replace this phase's review entries on resume, preserving other manual actions.
-$companyWebsiteExistingActions = Get-Variable -Name ManualActions -ValueOnly -ErrorAction Ignore
-$ManualActions = [Collections.ArrayList]@($companyWebsiteExistingActions | Where-Object {
-    $null -ne $_ -and (Get-HuduCompanyProperty $_ 'ManualActionKey') -notlike 'CompanyWebsiteSync:*'
-})
 foreach ($result in $CompanyWebsiteSyncResults) {
-    if ($result.Status -notin 'Review', 'Failed') { continue }
-    Write-Warning "$($result.CompanyName): $($result.Reason)"
-    $mapping = $companyWebsiteScope[[string]$result.CompanyID]
-    $source = Get-HuduCompanyProperty (Get-HuduCompanyProperty $mapping 'ITGCompanyObject') 'attributes'
-    $null = $ManualActions.Add([pscustomobject]@{
-        ManualActionKey="CompanyWebsiteSync:$($result.CompanyID)"; Type='Company - Website'; Document_Name=$result.CompanyName
-        Company_Name=$result.CompanyName; HuduID=$result.CompanyID; Field_Name='Website'; Notes=$result.Reason
-        Action='Review the company website field and its Websites collection in Hudu.'; Data=($result.Candidates -join '; ')
-        Hudu_URL=(Get-HuduCompanyProperty $result.Company 'url'); ITG_URL=(Get-HuduCompanyProperty $source 'resource-url')
-    })
+    if ($result.Status -eq 'Failed') { Write-Warning "$($result.CompanyName): $($result.Reason)" }
 }
 $CompanyWebsiteSyncResults | Select-Object CompanyID, CompanyName, Status, Website, Reason, Candidates, ITGlueDomainID, ITGlueOrganizationID, @{Name='CreatedWebsiteID';Expression={ Get-HuduCompanyProperty $_.CreatedWebsite 'id' }} |
     ConvertTo-Json -Depth 10 -AsArray | Set-Content -LiteralPath (Join-Path $MigrationLogsPath 'CompanyWebsiteSync.json') -Encoding utf8 -ErrorAction Stop
-ConvertTo-Json -InputObject @($ManualActions) -Depth 100 | Set-Content -LiteralPath (Join-Path $MigrationLogsPath 'ManualActions.json') -Encoding utf8 -ErrorAction Stop
-Write-Host "Company websites: $(@($CompanyWebsiteSyncResults | Where-Object Status -eq UpdatedCompany).Count) homepage(s) filled; $(@($CompanyWebsiteSyncResults | Where-Object Status -eq CreatedWebsite).Count) website record(s) created; $(@($CompanyWebsiteSyncResults | Where-Object { $_.Status -in 'Review', 'Failed' }).Count) item(s) need review." -ForegroundColor Cyan
+Write-Host "Company websites: $(@($CompanyWebsiteSyncResults | Where-Object Status -eq UpdatedCompany).Count) homepage(s) filled; $(@($CompanyWebsiteSyncResults | Where-Object Status -eq CreatedWebsite).Count) website record(s) created." -ForegroundColor Cyan

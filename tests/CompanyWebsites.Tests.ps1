@@ -199,10 +199,9 @@ function Invoke-CompanyWebsiteFixture {
         Assert-CompanyWebsite ($sourceAddress.Url -eq $filled.Website -and $sourceMapping.ITGObject.attributes.'organization-id' -eq $filled.ITGlueOrganizationID -and
             @($MatchedCompanies | Where-Object { $_.ITGID -eq $filled.ITGlueOrganizationID -and $_.HuduID -eq $filled.CompanyID }).Count -gt 0) 'A filled homepage cannot be traced to a domain owned by its mapped ITGlue organization.'
     }
-    Assert-CompanyWebsite (@($ManualActions | Where-Object { (Get-HuduCompanyProperty $_ 'ManualActionKey') -eq 'CompanyWebsiteSync:2' }).Count -eq 0 -and @($ManualActions | Where-Object Type -eq Unrelated).Count -eq 1) 'Old review actions were retained or unrelated manual actions were removed.'
-    foreach ($id in @(4,5,11,12,18,19,22,99)) {
-        Assert-CompanyWebsite (@($ManualActions | Where-Object { (Get-HuduCompanyProperty $_ 'ManualActionKey') -eq "CompanyWebsiteSync:$id" }).Count -eq 1) "A review or failure was not recorded for company $id."
-    }
+    Assert-CompanyWebsite ($ManualActions.Count -eq 1 -and $ManualActions[0].Type -eq 'Unrelated') 'Optional website enrichment added manual actions, retained older website review entries, or removed an unrelated action.'
+    $savedManualActions = @($manual | ConvertFrom-Json)
+    Assert-CompanyWebsite ($savedManualActions.Count -eq 1 -and $savedManualActions[0].Type -eq 'Unrelated') 'The saved manual-actions snapshot still includes optional website enrichment.'
     if ($ImportEnabled) {
         Assert-CompanyWebsite (@($remoteWebsites | Where-Object { $_.company_id -eq 7 -and $_.name -eq 'https://newwebsite.co.uk' }).Count -eq 1) 'The company homepage was not created under its own company when another company owned the same domain.'
         $paused = $MonitoringDisabled.ToString().ToLowerInvariant()
@@ -226,12 +225,12 @@ function Invoke-CompanyWebsiteFixture {
     Assert-CompanyWebsite (@($ManualActions | Where-Object { (Get-HuduCompanyProperty $_ 'ManualActionKey') -in 'CompanyWebsiteSync:13','CompanyWebsiteSync:14' }).Count -eq 0) 'A recovered company or website retained obsolete review actions.'
     $callsBefore = $calls.Count
     . $phase -WarningAction SilentlyContinue 6>$null
-    Assert-CompanyWebsite ($calls.Count -eq $callsBefore -and @($ManualActions | Where-Object { (Get-HuduCompanyProperty $_ 'ManualActionKey') -eq 'CompanyWebsiteSync:4' }).Count -eq 1) 'A completed rerun made more writes or duplicated manual review actions.'
+    Assert-CompanyWebsite ($calls.Count -eq $callsBefore -and $ManualActions.Count -eq 1 -and $ManualActions[0].Type -eq 'Unrelated') 'A completed rerun made more writes or added optional website manual actions.'
     Assert-CompanyWebsite ($HuduWebsites.Count -eq $remoteWebsites.Count) 'The current-session website cache lost a created website.'
     if (-not $Failure -and $ImportEnabled) {
         $state.FailList = $true
         . $phase -WarningVariable listingWarnings -WarningAction SilentlyContinue 6>$null
-        Assert-CompanyWebsite ($calls.Count -eq $callsBefore -and $CompanyWebsiteSyncResults[0].Status -eq 'Failed' -and @($listingWarnings).Count -gt 0) 'A failed destination listing made changes or stopped the migration without a review record.'
+        Assert-CompanyWebsite ($calls.Count -eq $callsBefore -and $CompanyWebsiteSyncResults[0].Status -eq 'Failed' -and @($listingWarnings).Count -gt 0 -and $ManualActions.Count -eq 1) 'A failed destination listing made changes, lacked a diagnostic, or added an optional manual action.'
         Assert-CompanyWebsite (($jobs | Select-Object -Last 1) -eq 'Complete:Company Websites') 'A failed listing left the migration job running.'
     }
 }
@@ -239,6 +238,19 @@ function Invoke-CompanyWebsiteFixture {
 $tempParent = [IO.Path]::GetFullPath([IO.Path]::GetTempPath())
 $testRoot = Join-Path $tempParent "itglue-company-websites-$([guid]::NewGuid().ToString('N'))"
 try {
+    & {
+        $cleanupPath = Join-Path $testRoot 'saved-actions'
+        $null = [IO.Directory]::CreateDirectory($cleanupPath)
+        $savedPath = Join-Path $cleanupPath 'ManualActions.json'
+        ConvertTo-Json -InputObject @(
+            @{Type='Unrelated';Document_Name='Saved action not loaded yet'},
+            @{Type='Company - Website';ManualActionKey='CompanyWebsiteSync:4'}
+        ) | Set-Content -LiteralPath $savedPath
+        $ManualActions = [Collections.ArrayList]::new()
+        . "$repoRoot/Public/Jobs/Sync-CompanyWebsites.ps1" -MigrationLogsPath $cleanupPath -CompanyMappings @() 6>$null
+        $retained = @(Get-Content -LiteralPath $savedPath -Raw | ConvertFrom-Json)
+        Assert-CompanyWebsite ($retained.Count -eq 1 -and $retained[0].Type -eq 'Unrelated' -and $ManualActions.Count -eq 0) 'Cleaning optional website entries on a cold resume lost another stage''s saved manual actions.'
+    }
     Invoke-CompanyWebsiteFixture -Path (Join-Path $testRoot 'monitoring-on') -MonitoringDisabled $false
     Invoke-CompanyWebsiteFixture -Path (Join-Path $testRoot 'monitoring-off') -MonitoringDisabled $true
     Invoke-CompanyWebsiteFixture -Path (Join-Path $testRoot 'imports-off') -MonitoringDisabled $true -ImportEnabled $false

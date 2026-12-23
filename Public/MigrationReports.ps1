@@ -25,12 +25,12 @@ function Export-MigrationReportCsv {
         }
     )
     if ($csvRows.Count -gt 0) {
-        $csvRows | Export-Csv -LiteralPath $Path -NoTypeInformation -Encoding utf8BOM
+        $csvRows | Export-Csv -LiteralPath $Path -Encoding utf8BOM
     } else {
         $empty = [ordered]@{}
         foreach ($column in $Columns) { $empty[$column] = '' }
         # An empty report still needs a CSV with the same column headings.
-        ([pscustomobject]$empty | ConvertTo-Csv -NoTypeInformation)[0] | Set-Content -LiteralPath $Path -Encoding utf8BOM
+        ([pscustomobject]$empty | ConvertTo-Csv)[0] | Set-Content -LiteralPath $Path -Encoding utf8BOM
     }
 }
 
