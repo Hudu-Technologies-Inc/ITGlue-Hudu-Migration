@@ -10,7 +10,13 @@ function Assert-CompanyWebsite {
     if (-not $Condition) { throw $Message }
     $script:checks++
 }
-$rules = Import-HuduWebsiteSuffixRules
+$suffixFixture = @(
+    '// Fixture version; Mozilla Public License 2.0', '// ===BEGIN ICANN DOMAINS==='
+    'com', 'net', 'org', 'co.uk', 'com.au', 'k12.ca.us', 'io', 'fr', '*.ck', '!www.ck', '*.kawasaki.jp', '!city.kawasaki.jp'
+    for ($index=0; $index -lt 1000; $index++) { "fixture$index.test" }
+    '// ===END ICANN DOMAINS===', '// ===BEGIN PRIVATE DOMAINS===', 'github.io'
+) -join "`n"
+$rules = ConvertFrom-HuduWebsiteSuffixList -Content $suffixFixture -RequireComplete
 foreach ($case in @(
     @('example.com', 'example.com', $true),
     @('HTTPS://WWW.Example.COM./about?x=1#top', 'example.com', $true),
@@ -128,7 +134,7 @@ function Invoke-CompanyWebsiteFixture {
     )
     $calls = [Collections.Generic.List[object]]::new()
     $jobs = [Collections.Generic.List[string]]::new()
-    $state = @{Failure=$Failure;NextWebsite=2000;CompanyReads=0;WebsiteReads=0;FailList=$false}
+    $state = @{Failure=$Failure;NextWebsite=2000;CompanyReads=0;WebsiteReads=0;FailList=$false;WebsiteFailure=''}
     function Start-MigrationJob { param($Name) $jobs.Add("Start:$Name") }
     function Complete-MigrationJob { param($Name,$CompletedAt) $jobs.Add("Complete:$Name") }
     function Invoke-RestMethod { throw 'Live requests are forbidden in company website tests.' }
@@ -143,6 +149,13 @@ function Invoke-CompanyWebsiteFixture {
     function Get-HuduWebsites {
         [CmdletBinding()]param()
         $state.WebsiteReads++
+        if ($state.WebsiteFailure -eq 'empty') { return }
+        if ($state.WebsiteFailure) {
+            if ($state.WebsiteFailure -eq 'partial') { @{websites=@($remoteWebsites[0])} }
+            # Match HuduAPI's internally caught request errors and null/partial output.
+            try { Write-Error 'Simulated caught website page failure' -ErrorAction Stop } catch { }
+            return
+        }
         @{websites=$remoteWebsites.ToArray()}
     }
     function Set-HuduCompany {
@@ -228,16 +241,75 @@ function Invoke-CompanyWebsiteFixture {
     Assert-CompanyWebsite ($calls.Count -eq $callsBefore -and $ManualActions.Count -eq 1 -and $ManualActions[0].Type -eq 'Unrelated') 'A completed rerun made more writes or added optional website manual actions.'
     Assert-CompanyWebsite ($HuduWebsites.Count -eq $remoteWebsites.Count) 'The current-session website cache lost a created website.'
     if (-not $Failure -and $ImportEnabled) {
+        foreach ($readFailure in 'null', 'partial') {
+            $state.WebsiteFailure = $readFailure
+            . $phase -WarningVariable listingWarnings -WarningAction SilentlyContinue 6>$null
+            Assert-CompanyWebsite ($calls.Count -eq $callsBefore -and $CompanyWebsiteSyncResults[0].Status -eq 'Failed' -and @($listingWarnings).Count -gt 0) 'A silently failed or partial website listing caused a write or lacked a warning.'
+        }
+        $state.WebsiteFailure = ''
+        $auditLock = [IO.File]::Open((Join-Path $Path 'CompanyWebsiteSync.json'), [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+        try { . $phase -WarningVariable auditWarnings 3>$null 6>$null } finally { $auditLock.Dispose() }
+        Assert-CompanyWebsite (@($auditWarnings | Where-Object { $_ -like 'Optional company website reconciliation did not finish*' }).Count -eq 1 -and ($jobs | Select-Object -Last 1) -eq 'Complete:Company Websites') 'An optional audit write failure escaped the phase or left its timer running.'
         $state.FailList = $true
         . $phase -WarningVariable listingWarnings -WarningAction SilentlyContinue 6>$null
         Assert-CompanyWebsite ($calls.Count -eq $callsBefore -and $CompanyWebsiteSyncResults[0].Status -eq 'Failed' -and @($listingWarnings).Count -gt 0 -and $ManualActions.Count -eq 1) 'A failed destination listing made changes, lacked a diagnostic, or added an optional manual action.'
         Assert-CompanyWebsite (($jobs | Select-Object -Last 1) -eq 'Complete:Company Websites') 'A failed listing left the migration job running.'
+        $state.FailList = $false
+        $state.WebsiteFailure = 'empty'
+        $remoteWebsites.Clear()
+        . $phase -WarningAction SilentlyContinue 6>$null
+        Assert-CompanyWebsite ($remoteWebsites.Count -gt 0 -and @($CompanyWebsiteSyncResults | Where-Object Status -eq CreatedWebsite).Count -eq $remoteWebsites.Count) 'A successful empty collection prevented valid website creation.'
+        $state.WebsiteFailure = ''
+        $callsBefore = $calls.Count
+        . $phase -WarningAction SilentlyContinue 6>$null
+        Assert-CompanyWebsite ($calls.Count -eq $callsBefore) 'An initially empty collection caused duplicate creation on resume.'
     }
+}
+
+function Test-WebsiteSuffixCache {
+    param([string]$Path)
+    $state = @{Requests=0;Content=[Text.Encoding]::UTF8.GetBytes($suffixFixture);Fail=$false}
+    function Invoke-WebRequest {
+        [CmdletBinding()]param($Uri,$MaximumRedirection,$TimeoutSec)
+        $state.Requests++
+        Assert-CompanyWebsite ($Uri -ceq 'https://publicsuffix.org/list/public_suffix_list.dat' -and $MaximumRedirection -eq 0 -and $TimeoutSec -eq 30) 'The suffix download changed source, followed redirects, or lost its timeout.'
+        if ($state.Fail) { throw 'Simulated download failure' }
+        @{Content=$state.Content}
+    }
+    $cachePath = Join-Path $Path 'public_suffix_list.dat'
+    $checkedPath = Join-Path $Path 'public_suffix_list.checked'
+    $downloaded = Import-HuduWebsiteSuffixRules -CacheDirectory $Path
+    $cache = Get-Content -LiteralPath $cachePath -Raw
+    Assert-CompanyWebsite ($downloaded.Exact.Contains('co.uk') -and $cache -match 'Mozilla Public License' -and $cache -notmatch 'PRIVATE|github.io') 'The downloaded cache lost its license/rules or included private suffixes.'
+    $null = Import-HuduWebsiteSuffixRules -CacheDirectory $Path
+    Assert-CompanyWebsite ($state.Requests -eq 1) 'A fresh cache was downloaded again.'
+    foreach ($invalid in @('<html>Unavailable</html>', $suffixFixture.Replace('// ===END ICANN DOMAINS===', ''), $suffixFixture.Replace("`ncom`n", "`ninvalid`n"), ('x' * (2MB + 1)))) {
+        (Get-Item -LiteralPath $checkedPath).LastWriteTimeUtc = [datetime]::UtcNow.AddDays(-2)
+        $state.Content = $invalid
+        $fallback = Import-HuduWebsiteSuffixRules -CacheDirectory $Path -WarningVariable cacheWarnings -WarningAction SilentlyContinue
+        Assert-CompanyWebsite ($fallback.Exact.Contains('com') -and (Get-Content -LiteralPath $cachePath -Raw) -ceq $cache -and @($cacheWarnings).Count -gt 0) 'An invalid refresh replaced the valid suffix cache or lacked a warning.'
+    }
+    (Get-Item -LiteralPath $checkedPath).LastWriteTimeUtc = [datetime]::UtcNow.AddDays(-2)
+    $state.Fail = $true
+    $null = Import-HuduWebsiteSuffixRules -CacheDirectory $Path -WarningAction SilentlyContinue
+    Assert-CompanyWebsite ((Get-Content -LiteralPath $cachePath -Raw) -ceq $cache) 'A failed refresh discarded the valid cache.'
+    $requestsBefore = $state.Requests
+    $null = Import-HuduWebsiteSuffixRules -CacheDirectory $Path
+    Assert-CompanyWebsite ($state.Requests -eq $requestsBefore) 'A failed refresh was retried within one day.'
+    $uncachedPath = Join-Path $Path 'uncached'
+    foreach ($attempt in 1..2) {
+        $failed = $false
+        try { $null = Import-HuduWebsiteSuffixRules -CacheDirectory $uncachedPath } catch { $failed = $true }
+        Assert-CompanyWebsite ($failed -and -not (Test-Path -LiteralPath (Join-Path $uncachedPath 'public_suffix_list.dat'))) 'A missing cache and failed download did not stop optional enrichment.'
+    }
+    Assert-CompanyWebsite ($state.Requests -eq ($requestsBefore + 1)) 'An uncached failed request bypassed the daily limit.'
 }
 
 $tempParent = [IO.Path]::GetFullPath([IO.Path]::GetTempPath())
 $testRoot = Join-Path $tempParent "itglue-company-websites-$([guid]::NewGuid().ToString('N'))"
 try {
+    Test-WebsiteSuffixCache -Path (Join-Path $testRoot 'cache')
+    $PSDefaultParameterValues = @{'Import-HuduWebsiteSuffixRules:CacheDirectory'=(Join-Path $testRoot 'cache')}
     & {
         $cleanupPath = Join-Path $testRoot 'saved-actions'
         $null = [IO.Directory]::CreateDirectory($cleanupPath)

@@ -286,7 +286,7 @@ For a company with a blank website field, candidates must be recorded under that
 
 When a company's website field has no corresponding Hudu Website, the migration adds a website record under that company. This existence check includes archived records and websites without ITGlue mappings. Host matching ignores HTTP versus HTTPS, paths, trailing dots, and root-domain `www` aliases, so formatting differences do not create duplicates. Creation follows `ImportDomains` and `DisableWebsiteMonitoring`, including the advanced monitoring flags. Domain activity is not checked.
 
-Decisions, source ITGlue organization/domain IDs for filled homepages, and created website IDs are saved in `CompanyWebsiteSync.json`; company mappings are updated for resume. API failures produce warnings, while unresolved choices remain in this audit log. Older website-enrichment manual actions are cleared when this phase runs. Root-domain detection uses the bundled ICANN section of the [Public Suffix List](https://publicsuffix.org/list/), including country suffixes such as `co.uk`. Its version and MPL 2.0 notice are retained in `Public/Data/public_suffix_list.dat`; the migration reads this local copy without downloading rules at runtime.
+Decisions, source ITGlue organization/domain IDs for filled homepages, and created website IDs are saved in `CompanyWebsiteSync.json`; company mappings are updated for resume. API failures produce warnings, while unresolved choices remain in this audit log. Older website-enrichment manual actions are cleared when this phase runs. Root-domain detection uses the ICANN section of the [Public Suffix List](https://publicsuffix.org/list/), including country suffixes such as `co.uk`. The migration downloads it from the official HTTPS endpoint, with redirects disabled, and caches validated rules under `%LOCALAPPDATA%\ITGlue-Hudu-Migration`. Refreshes are attempted at most once daily. A failed or invalid download retains the last valid cache; without usable rules, optional website enrichment is skipped. The cache retains the source version and MPL 2.0 notice; no `.dat` file is bundled with the project.
 
 Offline reconciliation checks: `pwsh -NoProfile -File tests/CompanyWebsites.Tests.ps1`.
 
@@ -300,7 +300,7 @@ Wrap-up saves local HTML and companion CSV files in the migration logs and creat
 
 Each article has its CSV attached in Related Files and links to the other reports from the current run. Article placeholders reserve the URLs before final content is published. Local reports link to each other and their CSVs, and remain available if Hudu publication or an attachment upload fails. Reruns reuse the global articles and replace earlier report CSV attachments after the new upload and article update succeed.
 
-The manual-actions report includes legacy screenshot repair guidance when at least 20 missing-image actions have no Amazon S3 source URL. It points to `Private\Repair-ITGlueLegacyStepScreenshots.ps1` and explains that repair requires web access to ITGlue with a valid JWT or authenticated web session. Image validation and upload failures do not count toward this threshold.
+The manual-actions report includes legacy screenshot repair guidance when at least 20 missing-image actions have no Amazon S3 source URL. The conditional note identifies the optional repair tool and its web-access requirement. Image validation and upload failures do not count toward this threshold.
 
 Offline report publication and CSV checks: `pwsh -NoProfile -File tests/MigrationReports.Tests.ps1`.
 

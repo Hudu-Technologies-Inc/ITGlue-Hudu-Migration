@@ -1,14 +1,17 @@
 if (-not (Get-Command Get-HuduCompanyProperty -ErrorAction Ignore)) { . "$PSScriptRoot/CompanyMatching.ps1" }
 
-function Import-HuduWebsiteSuffixRules {
-    param([string]$Path = (Join-Path $PSScriptRoot 'Data/public_suffix_list.dat'))
+function ConvertFrom-HuduWebsiteSuffixList {
+    param([string]$Content, [switch]$RequireComplete)
+    if ($Content.Length -gt 2MB -or ($RequireComplete -and $Content -notmatch '(?s)// ===BEGIN ICANN DOMAINS===.*// ===END ICANN DOMAINS===')) {
+        throw 'The public suffix list is oversized or missing its ICANN section.'
+    }
     $rules = [pscustomobject]@{
         Exact=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
         Wildcard=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
         Exception=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     }
     $idn = [Globalization.IdnMapping]::new()
-    foreach ($line in (Get-Content -LiteralPath $Path -Encoding utf8 -ErrorAction Stop)) {
+    foreach ($line in ($Content -split '\r?\n')) {
         if ($line -eq '// ===BEGIN PRIVATE DOMAINS===') { break }
         $rule = ($line.Trim() -split '\s+', 2)[0]
         if (-not $rule -or $rule.StartsWith('//')) { continue }
@@ -17,8 +20,49 @@ function Import-HuduWebsiteSuffixRules {
         elseif ($rule.StartsWith('*.')) { $set = $rules.Wildcard; $rule = $rule.Substring(2) }
         $null = $set.Add($idn.GetAscii($rule))
     }
-    if ($rules.Exact.Count -eq 0) { throw 'The bundled public suffix rules are empty.' }
+    if ($rules.Exact.Count -eq 0 -or ($RequireComplete -and ($rules.Exact.Count -lt 1000 -or
+        -not $rules.Exact.Contains('com') -or -not $rules.Exact.Contains('net') -or
+        -not $rules.Exact.Contains('org') -or -not $rules.Exact.Contains('co.uk')))) { throw 'The public suffix rules are empty or incomplete.' }
     return $rules
+}
+
+function Import-HuduWebsiteSuffixRules {
+    [CmdletBinding()]
+    param(
+        [string]$Path,
+        [string]$CacheDirectory = (Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'ITGlue-Hudu-Migration')
+    )
+    if ($Path) { return ConvertFrom-HuduWebsiteSuffixList -Content (Get-Content -LiteralPath $Path -Raw -Encoding utf8 -ErrorAction Stop) -RequireComplete }
+    $cachePath = Join-Path $CacheDirectory 'public_suffix_list.dat'
+    $checkedPath = Join-Path $CacheDirectory 'public_suffix_list.checked'
+    $cached = $null
+    try { $cached = ConvertFrom-HuduWebsiteSuffixList -Content (Get-Content -LiteralPath $cachePath -Raw -Encoding utf8 -ErrorAction Stop) -RequireComplete } catch { }
+    $temporaryPath = $null
+    try {
+        # Limit requests to once per day, including failed attempts.
+        if ((Test-Path -LiteralPath $checkedPath -PathType Leaf) -and (Get-Item -LiteralPath $checkedPath -ErrorAction Stop).LastWriteTimeUtc -gt [datetime]::UtcNow.AddDays(-1)) {
+            if ($cached) { return $cached }
+            throw 'No valid public suffix cache is available; a download was already attempted within the last day.'
+        }
+        $null = [IO.Directory]::CreateDirectory($CacheDirectory)
+        [IO.File]::WriteAllText($checkedPath, [datetime]::UtcNow.ToString('o'))
+        $response = Invoke-WebRequest -Uri 'https://publicsuffix.org/list/public_suffix_list.dat' -MaximumRedirection 0 -TimeoutSec 30 -ErrorAction Stop
+        $content = if ($response.Content -is [byte[]]) { [Text.Encoding]::UTF8.GetString($response.Content) } else { [string]$response.Content }
+        $rules = ConvertFrom-HuduWebsiteSuffixList -Content $content -RequireComplete
+        # Retain the source header/license and ICANN rules; private suffixes are not used.
+        $endMarker = '// ===END ICANN DOMAINS==='
+        $content = $content.Substring(0, $content.IndexOf($endMarker) + $endMarker.Length) + "`n"
+        $temporaryPath = Join-Path $CacheDirectory "$([guid]::NewGuid().ToString('N')).tmp"
+        [IO.File]::WriteAllText($temporaryPath, $content, [Text.UTF8Encoding]::new($false))
+        [IO.File]::Move($temporaryPath, $cachePath, $true)
+        return $rules
+    } catch {
+        if (-not $cached) { throw }
+        Write-Warning "Could not refresh the public suffix list; using the validated cached copy. $($_.Exception.Message)"
+        return $cached
+    } finally {
+        if ($temporaryPath -and [IO.File]::Exists($temporaryPath)) { [IO.File]::Delete($temporaryPath) }
+    }
 }
 
 function Get-HuduWebsiteRegisteredDomain {

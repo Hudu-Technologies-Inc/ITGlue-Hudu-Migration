@@ -43,7 +43,10 @@ try {
     # Refresh destination data on normal and resumed runs. Saved company mappings
     # can predate a homepage entered by a user, or a previously created website.
     $HuduCompanies = @(Expand-HuduCompanyWebsiteResponse -Response (Get-HuduCompanies -ErrorAction Stop) -Resource company)
-    $HuduWebsites = @(Expand-HuduCompanyWebsiteResponse -Response (Get-HuduWebsites -ErrorAction Stop) -Resource website)
+    $companyWebsiteReadErrors = @()
+    $HuduWebsites = @(Expand-HuduCompanyWebsiteResponse -Response (Get-HuduWebsites -ErrorAction Stop -ErrorVariable companyWebsiteReadErrors) -Resource website)
+    # HuduAPI can catch a failed page internally and return an empty/partial list.
+    if ($companyWebsiteReadErrors.Count) { throw 'Hudu could not verify the complete website collection; optional reconciliation was skipped.' }
     $companyWebsiteCurrent = @{}
     foreach ($company in $HuduCompanies) { $companyWebsiteCurrent[[string](Get-HuduCompanyProperty $company 'id')] = $company }
     $companyWebsiteScopedCompanies = @(foreach ($id in $companyWebsiteScope.Keys) {

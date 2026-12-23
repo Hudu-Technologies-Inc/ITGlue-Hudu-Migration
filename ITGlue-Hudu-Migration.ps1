@@ -678,6 +678,8 @@ $null = Start-MigrationJob -Name 'Company Websites' -Enabled:(@($CompaniesToMigr
 try {
     . "$PSScriptRoot\Public\Jobs\Sync-CompanyWebsites.ps1" -MigrationLogsPath $MigrationLogs -CompanyMappings @($CompaniesToMigrate) -WebsiteMappings @($MatchedWebsites) -CreateMissingWebsites:($ImportDomains -eq $true) -DisableWebsiteMonitoring:($DisableWebsiteMonitoring -eq $true)
     $MatchedCompanies | ConvertTo-Json -Depth 100 | Out-File "$MigrationLogs\Companies.json" -Encoding utf8
+} catch {
+    Write-Warning "Optional company website reconciliation did not finish; migration will continue. $($_.Exception.Message)" -WarningAction Continue
 } finally {
     $null = Complete-MigrationJob -Name 'Company Websites' -CompletedAt (Get-Date)
 }

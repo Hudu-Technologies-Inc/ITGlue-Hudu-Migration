@@ -125,7 +125,7 @@ try {
         [CmdletBinding()]param($Name)
         # Never update a customer article that happens to have the same title.
         [pscustomobject]@{id=333;name=$Name;company_id=88}
-        if ($existingArticle) { [pscustomobject]@{article=[pscustomobject]@{id=444;name=$Name;company_id=$null;url='/kb/access-report'}} }
+        if ($existingArticle) { [pscustomobject]@{article=[pscustomobject]@{id=444;name=$Name;company_id=$null;url='/kb/access-report';content=$writes[-1].Content}} }
     }
     function New-HuduArticle {
         [CmdletBinding()]param($Name, $Content)
@@ -137,6 +137,7 @@ try {
         [CmdletBinding()]param($Id, $Name, $Content)
         if ($failHudu) { throw 'Fixture Hudu failure' }
         $writes.Add([pscustomobject]@{Action='Set';Id=$Id;Content=$Content})
+        @{article=@{id=$Id;name=$Name;company_id=$null;url='/kb/access-report';content=$Content}}
     }
     $csvUploads = [Collections.Generic.List[object]]::new()
     function Get-HuduUploads { [CmdletBinding()]param() @() }
