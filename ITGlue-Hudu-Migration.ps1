@@ -198,6 +198,12 @@ $ScriptStartTime = $(Get-Date)
 Write-Host "Safety Tests have passed! Starting migration $ScriptStartTime"
 $JobStartTime = $JobStartTime ?? @{}
 $MigrationJobTimeline = $MigrationJobTimeline ?? [System.Collections.ArrayList]@()
+. "$PSScriptRoot\Public\MigrationStatus.ps1"
+$MigrationStatusArticle = @{
+    Active=$true; ArticleId=0; Pinned=$false; StartedAt=$ScriptStartTime
+    EstimatedDuration=$estimatedJobDuration; EstimatedCompletionAt=$estimatedCompletionAt
+}
+Update-HuduMigrationStatus -State $MigrationStatusArticle -CurrentTask 'Preparing migration'
 
 # Setup some variables
 $MatchedInterfaces = [System.Collections.ArrayList]@()
@@ -218,7 +224,7 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Companies.json")) {
     Write-Host "Loading Previous Companies Migration"
     $MatchedCompanies = Get-Content "$MigrationLogs\Companies.json" -raw | Out-String | ConvertFrom-Json
 } else {
-    $null = Start-MigrationJob -Name "Companies"
+    $null = Start-MigrationJob -Name "Companies" -Enabled:($ImportCompanies -eq $true)
     #Import Companies
     Write-Host "Fetching Companies from IT Glue" -ForegroundColor Green
     $CompanySelect = { (Get-ITGlueOrganizations -page_size 1000 -page_number $i).data }
@@ -452,7 +458,7 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Locations.json")) {
     Write-Host "Loading Previous Locations Migration"
     $MatchedLocations = Get-Content "$MigrationLogs\Locations.json" -raw | Out-String | ConvertFrom-Json -depth 100
 } else {
-    $null = Start-MigrationJob -Name "Locations"
+    $null = Start-MigrationJob -Name "Locations" -Enabled:($ImportLocations -eq $true)
     $ITGLocations = $ITGLocations |select @{n='HuduCompanyId';e={ $ITGCompaniesHashTable["$($_.attributes.'organization-id')"].huduid}},*
 
     $LocHuduItemFilter = { ($_.name -eq $itgimport.attributes.name -and $_.company_id -eq $itgimport.HuduCompanyId)`
@@ -560,7 +566,7 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Websites.json")) {
     Write-Host "Loading Previous Websites Migration"
     $MatchedWebsites = Get-Content "$MigrationLogs\Websites.json" -raw | Out-String | ConvertFrom-Json
 } else {
-    $null = Start-MigrationJob -Name "Websites"
+    $null = Start-MigrationJob -Name "Websites" -Enabled:($ImportDomains -eq $true)
     #Grab existing Websites in Hudu
     $HuduWebsites = Get-HuduWebsites
 
@@ -668,7 +674,7 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Websites.json")) {
 
 
 		
-$null = Start-MigrationJob -Name 'Company Websites'
+$null = Start-MigrationJob -Name 'Company Websites' -Enabled:(@($CompaniesToMigrate).Count -gt 0)
 try {
     . "$PSScriptRoot\Public\Jobs\Sync-CompanyWebsites.ps1" -MigrationLogsPath $MigrationLogs -CompanyMappings @($CompaniesToMigrate) -WebsiteMappings @($MatchedWebsites) -CreateMissingWebsites:($ImportDomains -eq $true) -DisableWebsiteMonitoring:($DisableWebsiteMonitoring -eq $true)
     $MatchedCompanies | ConvertTo-Json -Depth 100 | Out-File "$MigrationLogs\Companies.json" -Encoding utf8
@@ -686,7 +692,7 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Configurations.json")
     Write-Host "Loading Previous Configurations Migration"
     $MatchedConfigurations = Get-Content "$MigrationLogs\Configurations.json" -raw | Out-String | ConvertFrom-Json -depth 100
 } else {
-    $null = Start-MigrationJob -Name "Configurations"
+    $null = Start-MigrationJob -Name "Configurations" -Enabled:($ImportConfigurations -eq $true)
 
     #Get Configurations from IT Glue
     Write-Host "Fetching Configurations from IT Glue" -ForegroundColor Green
@@ -886,7 +892,7 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Contacts.json")) {
     $MatchedContacts = Get-Content "$MigrationLogs\Contacts.json" -raw | Out-String | ConvertFrom-Json -depth 100
 } else {
 
-    $null = Start-MigrationJob -Name "Contacts"
+    $null = Start-MigrationJob -Name "Contacts" -Enabled:($ImportContacts -eq $true)
 
     Write-Host "Fetching Contacts from IT Glue" -ForegroundColor Green
     $ContactsSelect = { Get-ITGlueAccessData -Response (Get-ITGlueContacts -page_size 1000 -page_number $i -include 'related_items,user_resource_accesses,group_resource_accesses') }
@@ -994,7 +1000,7 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\AssetLayouts.json")) 
     $MatchedLayouts = Get-Content "$MigrationLogs\AssetLayouts.json" -raw | Out-String | ConvertFrom-Json -depth 100
     $AllFields = Get-Content "$MigrationLogs\AssetLayoutsFields.json" -raw | Out-String | ConvertFrom-Json -depth 100
 } else {
-    $null = Start-MigrationJob -Name "Layouts"
+    $null = Start-MigrationJob -Name "Layouts" -Enabled:($ImportFlexibleAssetLayouts -eq $true)
 
     $ConfigImportAssetLayoutName = ($MatchedConfigurations.HuduObject | Select-Object name, asset_type | group-object -property asset_type | sort-object count -descending | Select-Object -first 1).name
 
@@ -1343,7 +1349,7 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Assets.json")) {
     $RelationsToCreate = [System.Collections.ArrayList](Get-Content "$MigrationLogs\RelationsToCreate.json" -raw | Out-String | ConvertFrom-Json -depth 100)
     $ManualActions = [System.Collections.ArrayList](Get-Content "$MigrationLogs\ManualActions.json" -raw | Out-String | ConvertFrom-Json -depth 100)
 } else {
-    $null = Start-MigrationJob -Name "Assets"
+    $null = Start-MigrationJob -Name "Assets" -Enabled:($ImportFlexibleAssets -eq $true)
 
     # Load raw passwords for embedded fields and future use
     $ITGPasswordsRaw = @()
@@ -1734,7 +1740,7 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\ArticleBase.json")) {
     Write-Host "Loading Article Migration"
     $MatchedArticles = Get-Content "$MigrationLogs\ArticleBase.json" -raw | Out-String | ConvertFrom-Json -depth 100
 } else {
-    $null = Start-MigrationJob -Name "Articles"
+    $null = Start-MigrationJob -Name "Articles" -Enabled:($ImportArticles -eq $true)
 
     if ($ImportArticles -eq $true) {
 
@@ -2111,7 +2117,7 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Passwords.json")) {
     Write-Host "Loading Previous Paswords Migration"
     $MatchedPasswords = Get-Content "$MigrationLogs\Passwords.json" -raw | Out-String | ConvertFrom-Json
 } else {
-    $null = Start-MigrationJob -Name "Passwords"
+    $null = Start-MigrationJob -Name "Passwords" -Enabled:($ImportPasswords -eq $true -or $ImportFlexibleAssets -eq $true)
 
     #Import Passwords
     Write-Host "Fetching Passwords from IT Glue" -ForegroundColor Green
@@ -2496,7 +2502,7 @@ $null = Start-MigrationJob -Name "Wrap-Up - Layouts"
 foreach ($layout in Get-HuduAssetLayouts) {write-host "setting $($(Set-HuduAssetLayout -id $layout.id -Active $true).asset_layout.name) as active" }
 if ($true -eq $DisableWebsiteMonitoring) {write-host "leaving websites unmonitored per user-config"} else {$MatchedWebsites.HuduObject | Where-Object {$_.id -and $_.id -gt 0} | Foreach-Object {write-host "Enabling advanced monitoring features for $($(Set-HuduWebsite -id $_.id -EnableDMARC 'true' -EnableDKIM 'true' -EnableSPF 'true' -DisableDNS 'false' -DisableSSL 'false' -DisableWhois 'false' -Paused 'false').name)" -ForegroundColor DarkCyan}}
 
-$null = Start-MigrationJob -Name "Wrap-Up - Asset Content Retry"
+$null = Start-MigrationJob -Name "Wrap-Up - Asset Content Retry" -Enabled:($ImportFlexibleAssets -eq $true)
 try {
     . "$PSScriptRoot\Public\Jobs\Invoke-AssetContentRetry.ps1"
 } finally {
@@ -2514,13 +2520,13 @@ $null = Start-MigrationJob -Name "Wrap-Up - Attachments"
 . (Join-Path $PSScriptRoot 'Add-HuduAttachmentsViaAPI.ps1')
 
 Write-Host "Articles - replacing IT Glue links, hard-coded images, attachment links, and hosted image anchors in one pass"
-$null = Start-MigrationJob -Name "Wrap-Up - Article Link Replacement"
+$null = Start-MigrationJob -Name "Wrap-Up - Article Link Replacement" -Enabled:($ImportArticles -eq $true)
 if (-not (Get-Command -Name Set-HuduImageAnchorsReplaced -ErrorAction SilentlyContinue)) {
     . (Join-Path $PSScriptRoot 'Public/Set-HuduImageAnchorsReplaced.ps1')
 }
 . "$PSScriptRoot\Public\Jobs\Invoke-LinkReplacement.ps1"
 
-$null = Start-MigrationJob -Name "Wrap-Up - Article Content Commit"
+$null = Start-MigrationJob -Name "Wrap-Up - Article Content Commit" -Enabled:($ImportArticles -eq $true)
 try {
     . "$PSScriptRoot\Public\Jobs\Invoke-ArticleContentCommit.ps1"
 } finally {
@@ -2528,7 +2534,7 @@ try {
 }
 
 Write-Host "Assets - replacing rich text image and attachment links now that upload maps are available"
-$null = Start-MigrationJob -Name "Wrap-Up - Asset Link Replacement"
+$null = Start-MigrationJob -Name "Wrap-Up - Asset Link Replacement" -Enabled:($ImportFlexibleAssets -eq $true -or $ImportConfigurations -eq $true -or $ImportContacts -eq $true -or $ImportLocations -eq $true)
 . "$PSScriptRoot\Public\Jobs\Invoke-AssetRichTextLinkReplacement.ps1" -AttachmentUrlMapForReplacement $AttachmentUrlMapForReplacement -AttachmentUrlLookupForReplacement $AttachmentUrlLookupForReplacement
 $null = Complete-MigrationJob -Name "Wrap-Up - Asset Link Replacement" -CompletedAt (Get-Date)
 Write-TimedMessage -Timeout 3 -Message "Snapshot Point: Articles, attachments, and asset link replacements completed. Continue?" -DefaultResponse "continue to Manual Actions, please."
@@ -2550,7 +2556,7 @@ if ($true -eq $allowSettingFlagsAndTypes){
     . .\public\jobs\Add-HuduFlagsFlagtypes.ps1
 }
 
-write-host "wrapup 5/10... Standalone article attachment placeholders were handled during local article commit"; $null = Start-MigrationJob -Name "Wrap-Up - Articles as Attachments";
+write-host "wrapup 5/10... Standalone article attachment placeholders were handled during local article commit"; $null = Start-MigrationJob -Name "Wrap-Up - Articles as Attachments" -Enabled:$false;
 
 write-host "wrapup 6/10... Placing password folders if user-configured to do so... $($importPasswordFolders)"
 if ($true -eq $importPasswordFolders){
@@ -2580,6 +2586,7 @@ if ($true -eq ($shouldRunVaultJob ?? $false)){
     $null = Complete-MigrationJob -Name "Wrap-Up - Archiving Items" -CompletedAt $(Get-Date)
 }
 
+Update-HuduMigrationStatus -State $MigrationStatusArticle -CurrentTask 'Preparing migration reports' -Timeline @($MigrationJobTimeline)
 . "$PSScriptRoot\Public\Jobs\Write-PublicITGlueArticlesReport.ps1" -LocalOnly
 . "$PSScriptRoot\Public\Jobs\Write-ITGlueAccessReport.ps1" -MigrationLogsPath $MigrationLogs -ApiEndpoint $ITGAPIEndpoint -ApiKey $ITGKey -HuduBaseUrl $HuduBaseDomain -ITGlueBaseUrl $ITGURL -LocalOnly
 
@@ -2672,6 +2679,7 @@ if ($JobDurationReport.Count -gt 0) {
 $MigrationSummary | Out-File -FilePath "$MigrationLogs\MigrationSummary.txt" -Encoding utf8
 . "$PSScriptRoot\Public\Jobs\Write-MigrationReports.ps1" -MigrationLogsPath $MigrationLogs -HuduBaseUrl $HuduBaseDomain -ManualActions $ManualActions -Summary $MigrationSummary -IncludePublicArticles:($publicArticleReportRows.Count -gt 0)
 Write-Host $MigrationSummary -ForegroundColor DarkCyan
+Update-HuduMigrationStatus -State $MigrationStatusArticle -Complete
 
 Write-TimedMessage -Message "Press any key to view manual actions" -Timeout 3  -DefaultResponse "continue, view generative Manual Actions webpage, please."
 Start-Process "$MigrationLogs\ManualActions.html"

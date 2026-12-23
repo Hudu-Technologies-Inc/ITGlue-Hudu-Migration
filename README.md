@@ -270,6 +270,14 @@ Offline preparation/recovery checks: `pwsh -NoProfile -File tests/ArticleContent
 
 # Advanced / Other Use Cases
 
+## Live migration status in central KB
+
+Once safety checks pass, the migration creates and pins a global article named **ITGlue Migration Status**. It updates as enabled stages start, showing the current task, stages completed in this run, elapsed time, and the existing approximate duration/completion estimate. Each update includes its timestamp and reminds users to keep integrations disabled and avoid editing data until the migration operator confirms it is safe.
+
+The temporary notice is removed after wrap-up reports are published. If the migration is interrupted, the notice remains and is reused on the next run; same-named customer articles and unrelated global articles are preserved. Publication, pinning, and cleanup failures produce warnings without stopping migration processing. Elapsed time is a snapshot at the last stage update, not a continuously refreshed timer.
+
+Offline status and lifecycle checks: `pwsh -NoProfile -File tests/MigrationStatus.Tests.ps1`.
+
 ## Company websites and icons
 
 After website import, including on resumed runs, the migration reconciles company website fields with their Hudu Websites records. It uses fresh Hudu data and only processes companies in the migration scope.
