@@ -270,6 +270,18 @@ Offline preparation/recovery checks: `pwsh -NoProfile -File tests/ArticleContent
 
 # Advanced / Other Use Cases
 
+## Company websites and icons
+
+After website import, including on resumed runs, the migration reconciles company website fields with their Hudu Websites records. It uses fresh Hudu data and only processes companies in the migration scope.
+
+For a company with a blank website field, one distinct website is used directly. With several websites, subdomains are excluded (a `www` alias counts as its root domain). If one root domain remains, it is used. With multiple root domains, a unique close match to the company name is chosen, ignoring punctuation and common legal suffixes. Ambiguous or weak matches, and collections containing only subdomains, are added to manual actions for review. Existing company website fields are preserved.
+
+When a company's website field has no corresponding Hudu Website, the migration adds a website record under that company. Host matching ignores HTTP versus HTTPS, paths, trailing dots, and root-domain `www` aliases, so formatting differences do not create duplicates. Creation follows `ImportDomains` and `DisableWebsiteMonitoring`, including the advanced monitoring flags. Domain activity is not checked.
+
+Decisions and created website IDs are saved in `CompanyWebsiteSync.json`; company mappings and manual actions are updated for resume. Root-domain detection uses the bundled ICANN section of the [Public Suffix List](https://publicsuffix.org/list/), including country suffixes such as `co.uk`. Its version and MPL 2.0 notice are retained in `Public/Data/public_suffix_list.dat`; the migration reads this local copy without downloading rules at runtime.
+
+Offline reconciliation checks: `pwsh -NoProfile -File tests/CompanyWebsites.Tests.ps1`.
+
 ## Migration wrap-up reports
 
 Wrap-up saves local HTML and companion CSV files in the migration logs and creates or updates these global Hudu articles:

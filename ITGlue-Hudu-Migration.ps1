@@ -668,6 +668,14 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Websites.json")) {
 
 
 		
+$null = Start-MigrationJob -Name 'Company Websites'
+try {
+    . "$PSScriptRoot\Public\Jobs\Sync-CompanyWebsites.ps1" -MigrationLogsPath $MigrationLogs -CompanyMappings @($CompaniesToMigrate) -CreateMissingWebsites:($ImportDomains -eq $true) -DisableWebsiteMonitoring:($DisableWebsiteMonitoring -eq $true)
+    $MatchedCompanies | ConvertTo-Json -Depth 100 | Out-File "$MigrationLogs\Companies.json" -Encoding utf8
+} finally {
+    $null = Complete-MigrationJob -Name 'Company Websites' -CompletedAt (Get-Date)
+}
+
 ############################### Configurations ###############################
 	
 $ConfigMigrationName = $ConfigMigrationName ?? "Configurations"
@@ -2607,6 +2615,8 @@ $migratedItems = [ordered]@{
     'Companies Migrated'                         = Get-SafeCount $($MatchedCompanies | where-object {[int]($_.HuduID) -gt 0})
     'Locations Migrated'                         = Get-SafeCount $($MatchedLocations | where-object {[int]($_.HuduID) -gt 0})
     'Websites Migrated'                          = Get-SafeCount $($MatchedWebsites | where-object {[int]($_.HuduID) -gt 0})
+    'Company Website Fields Filled'              = Get-SafeCount @($CompanyWebsiteSyncResults | Where-Object Status -eq UpdatedCompany)
+    'Websites Created From Company Fields'       = Get-SafeCount @($CompanyWebsiteSyncResults | Where-Object Status -eq CreatedWebsite)
     'Configurations Migrated'                    = Get-SafeCount $($MatchedConfigurations | where-object {[int]($_.HuduID) -gt 0})
     'IPAM Interfaces/Networks/Addresses Migrated'= $($MatchedInterfaces.ProcessedAssetCount | Measure-Object -Sum).sum ?? 0
     'Contacts Migrated'                          = Get-SafeCount $($MatchedContacts | where-object {[int]($_.HuduID) -gt 0})

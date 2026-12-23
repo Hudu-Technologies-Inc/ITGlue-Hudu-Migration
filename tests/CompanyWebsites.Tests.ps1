@@ -1,0 +1,220 @@
+#requires -Version 7.5.1
+# Offline URL selection, scoped reconciliation, API failures, and resume checks.
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+$repoRoot = Split-Path $PSScriptRoot -Parent
+. "$repoRoot/Public/CompanyWebsites.ps1"
+$checks = 0
+function Assert-CompanyWebsite {
+    param([bool]$Condition, [string]$Message)
+    if (-not $Condition) { throw $Message }
+    $script:checks++
+}
+$rules = Import-HuduWebsiteSuffixRules
+foreach ($case in @(
+    @('example.com', 'example.com', $true),
+    @('HTTPS://WWW.Example.COM./about?x=1#top', 'example.com', $true),
+    @('www.example.co.uk', 'example.co.uk', $true),
+    @('portal.example.co.uk', 'example.co.uk', $false),
+    @('example.com.au', 'example.com.au', $true),
+    @('mail.example.com.au', 'example.com.au', $false),
+    @('example.k12.ca.us', 'example.k12.ca.us', $true),
+    @('tenant.github.io', 'github.io', $false),
+    @('www.ck', 'www.ck', $true),
+    @('www.com', 'www.com', $true),
+    @('sub.www.ck', 'www.ck', $false),
+    @('a.b.ck', 'a.b.ck', $true),
+    @('www.city.kawasaki.jp', 'city.kawasaki.jp', $true),
+    @('office.city.kawasaki.jp', 'city.kawasaki.jp', $false),
+    @('café.fr', 'xn--caf-dma.fr', $true),
+    @('example.test', 'example.test', $true)
+)) {
+    $address = ConvertTo-HuduCompanyWebsiteAddress -Value $case[0] -SuffixRules $rules
+    Assert-CompanyWebsite ($null -ne $address -and $address.RegisteredDomain -eq $case[1] -and $address.IsRoot -eq $case[2]) "Incorrect root-domain classification: $($case[0])."
+}
+foreach ($invalid in @($null, '', 'n/a', 'not a website', 'ftp://example.com', 'mailto:ops@example.com', 'https://user:NEVER-DISCLOSE-PASSWORD@example.com', 'https://example..com', 'https://-bad.com', 'https://com', 'https://xn--a.com', 'https://xn--not-valid-puny.com')) {
+    Assert-CompanyWebsite ($null -eq (ConvertTo-HuduCompanyWebsiteAddress -Value $invalid -SuffixRules $rules)) "An invalid company website was accepted: $invalid."
+}
+foreach ($case in @(
+    @{Name='Solo';Sites=@('https://portal.solo.com');Expected='https://portal.solo.com'},
+    @{Name='Acme Services LLC';Sites=@('https://vendor.net','https://portal.acme.com','https://acme.com');Expected='https://acme.com'},
+    @{Name='Root UK';Sites=@('https://portal.rootuk.co.uk','https://www.rootuk.co.uk');Expected='https://www.rootuk.co.uk'},
+    @{Name='Acme';Sites=@('http://www.acme.com','https://acme.com/path');Expected='https://acme.com'},
+    @{Name='Example Technologies, Inc.';Sites=@('exampletechnologie.com','unrelated.net');Expected='https://exampletechnologie.com'},
+    @{Name='Sierra Management Services';Sites=@('sms.org','otherdomain.com');Expected='https://sms.org'},
+    @{Name='The Café Company';Sites=@('xn--caf-dma.fr','otherdomain.fr');Expected='https://xn--caf-dma.fr'},
+    @{Name='Tied';Sites=@('tied.net','tied.com');Expected=''},
+    @{Name='Unrelated Company';Sites=@('alpha.org','zebra.net');Expected=''},
+    @{Name='Portals';Sites=@('mail.portals.com','portal.portals.com');Expected=''},
+    @{Name='Empty';Sites=@();Expected=''}
+)) {
+    $addresses = @($case.Sites | ForEach-Object { ConvertTo-HuduCompanyWebsiteAddress -Value $_ -SuffixRules $rules })
+    $selection = Select-HuduCompanyWebsite -CompanyName $case.Name -Addresses $addresses
+    $selectedUrl = if ($selection.Selected) { $selection.Selected.Url } else { '' }
+    Assert-CompanyWebsite ($selectedUrl -eq $case.Expected) "Unexpected company website choice for $($case.Name): $selectedUrl."
+}
+
+$mainSource = Get-Content -LiteralPath "$repoRoot/ITGlue-Hudu-Migration.ps1" -Raw
+$start = $mainSource.IndexOf("`$null = Start-MigrationJob -Name 'Company Websites'")
+$end = $mainSource.IndexOf('############################### Configurations ###############################', $start)
+Assert-CompanyWebsite ($start -gt $mainSource.IndexOf('############################### Websites ###############################') -and $end -gt $start) 'The reconciliation phase is not after website import and outside its resume branch.'
+$phase = [scriptblock]::Create("[CmdletBinding()]param()`n" + $mainSource.Substring($start, $end - $start).Replace('$PSScriptRoot', '$repoRoot'))
+
+function Invoke-CompanyWebsiteFixture {
+    param([string]$Path, [bool]$MonitoringDisabled, [bool]$ImportEnabled = $true, [string]$Failure = '')
+    $null = [IO.Directory]::CreateDirectory($Path)
+    $MigrationLogs = $Path
+    $DisableWebsiteMonitoring = $MonitoringDisabled
+    $ImportDomains = $ImportEnabled
+    $remoteCompanies = @{}
+    foreach ($spec in @(
+        @(1,'Solo',''), @(2,'Acme Services LLC',''), @(3,'Root UK',''), @(4,'Tied',''), @(5,'Portals',''),
+        @(6,'Existing','HTTP://WWW.Existing.COM./about?x=1#top'), @(7,'New Website','newwebsite.co.uk/about'),
+        @(8,'Outside Owner','https://newwebsite.co.uk'), @(9,'Outside Blank',''), @(10,'Empty',''), @(11,'Invalid','n/a'),
+        @(12,'Invalid Sites',''), @(13,'Fill Failure',''), @(14,'Create Failure','https://createfailure.com'),
+        @(15,'Fresh Homepage','https://current.com'), @(16,'Created On Prior Run','https://alreadycreated.com'), @(17,'Archived Only','')
+    )) {
+        $remoteCompanies[[string]$spec[0]] = [pscustomobject]@{id=$spec[0];name=$spec[1];website=$spec[2];url="/c/$($spec[0])";notes='NEVER-DISCLOSE-NOTES'}
+    }
+    $remoteWebsites = [Collections.Generic.List[object]]::new()
+    foreach ($spec in @(
+        @(1,'https://portal.solo.com'), @(2,'https://acme.com'), @(2,'https://portal.acme.com'), @(2,'https://vendor.net'),
+        @(3,'https://www.rootuk.co.uk'), @(3,'https://portal.rootuk.co.uk'), @(4,'https://tied.com'), @(4,'https://tied.net'),
+        @(5,'https://mail.portals.com'), @(5,'https://portal.portals.com'), @(6,'https://existing.com'), @(8,'https://newwebsite.co.uk'),
+        @(9,'https://outside.com'), @(12,'https://user:NEVER-DISCLOSE-PASSWORD@example.com'), @(12,'https://xn--a.com'), @(13,'https://fillfailure.com'),
+        @(15,'https://current.com'), @(16,'https://alreadycreated.com')
+    )) {
+        $remoteWebsites.Add([pscustomobject]@{id=(100 + $remoteWebsites.Count);company_id=$spec[0];name=$spec[1];archived_at=$null})
+    }
+    $remoteWebsites.Add([pscustomobject]@{id=999;company_id=17;name='https://archived.com';archived_at='2026-01-01'})
+    $MatchedCompanies = @(
+        foreach ($id in @(1,2,3,4,5,6,7,10,11,12,13,14,15,16,17,99)) {
+            [pscustomobject]@{ITGID=($id + 100);HuduID=$id;Matched=$true;CompanyName="Source $id";HuduCompanyObject=@{id=$id;website='https://stale-saved.com'};ITGCompanyObject=@{attributes=@{'resource-url'="https://fixture.itglue.test/$id"}}}
+        }
+        # A merged source company shares the destination, while an unmatched
+        # source company must remain in the saved mappings.
+        [pscustomobject]@{ITGID=998;HuduID=2;Matched=$true;CompanyName='Merged Source';HuduCompanyObject=@{id=2;website=''};ITGCompanyObject=@{}}
+        [pscustomobject]@{ITGID=999;HuduID='';Matched=$false;CompanyName='Unmatched';HuduCompanyObject='';ITGCompanyObject=@{}}
+    )
+    $CompaniesToMigrate = @($MatchedCompanies | Where-Object Matched)
+    $ManualActions = [Collections.ArrayList]@(
+        [pscustomobject]@{Type='Unrelated';Document_Name='Keep me'},
+        [pscustomobject]@{ManualActionKey='CompanyWebsiteSync:2';Type='Company - Website';Document_Name='Obsolete review'}
+    )
+    $calls = [Collections.Generic.List[object]]::new()
+    $jobs = [Collections.Generic.List[string]]::new()
+    $state = @{Failure=$Failure;NextWebsite=2000;CompanyReads=0;WebsiteReads=0;FailList=$false}
+    function Start-MigrationJob { param($Name) $jobs.Add("Start:$Name") }
+    function Complete-MigrationJob { param($Name,$CompletedAt) $jobs.Add("Complete:$Name") }
+    function Invoke-RestMethod { throw 'Live requests are forbidden in company website tests.' }
+    function Invoke-WebRequest { throw 'Website activity checks are forbidden in this test.' }
+    function Resolve-DnsName { throw 'DNS checks are forbidden in this test.' }
+    function Get-HuduCompanies {
+        [CmdletBinding()]param()
+        $state.CompanyReads++
+        if ($state.FailList) { throw 'Simulated company listing failure' }
+        @{companies=@($remoteCompanies.Values | ForEach-Object { $_ | ConvertTo-Json -Depth 10 | ConvertFrom-Json })}
+    }
+    function Get-HuduWebsites {
+        [CmdletBinding()]param()
+        $state.WebsiteReads++
+        @{websites=$remoteWebsites.ToArray()}
+    }
+    function Set-HuduCompany {
+        [CmdletBinding()]param($Id,$Website)
+        $calls.Add([pscustomobject]@{Action='Set';Id=$Id;Website=$Website})
+        if ($Id -eq 13 -and $state.Failure) {
+            switch ($state.Failure) {
+                'throw' { Write-Error 'Simulated company update failure'; return }
+                'null' { return $null }
+                'wrong' { return @{company=@{id=13;website='https://wrong.com'}} }
+            }
+        }
+        $remoteCompanies[[string]$Id].website = $Website
+        @{company=$remoteCompanies[[string]$Id]}
+    }
+    function New-HuduWebsite {
+        [CmdletBinding()]param($CompanyId,$Name,$Notes,$Paused,$DisableDNS,$DisableSSL,$DisableWhois,$EnableDMARC,$EnableDKIM,$EnableSPF)
+        $calls.Add([pscustomobject]@{Action='New';Id=$CompanyId;Name=$Name;Paused=$Paused;DNS=$DisableDNS;SSL=$DisableSSL;Whois=$DisableWhois;DMARC=$EnableDMARC;DKIM=$EnableDKIM;SPF=$EnableSPF})
+        if ($CompanyId -eq 14 -and $state.Failure) {
+            switch ($state.Failure) {
+                'throw' { Write-Error 'Simulated website create failure'; return }
+                'null' { return $null }
+                'wrong' { return @{website=@{id=666;company_id=8;name=$Name}} }
+            }
+        }
+        $state.NextWebsite++
+        $created = [pscustomobject]@{id=$state.NextWebsite;company_id=$CompanyId;name=$Name;archived_at=$null}
+        $remoteWebsites.Add($created)
+        # Exercise both supported response shapes.
+        if ($CompanyId -eq 7) { return @{website=$created} }
+        return $created
+    }
+    . $phase -WarningVariable syncWarnings -WarningAction SilentlyContinue 6>$null
+    Assert-CompanyWebsite (($jobs -join ',') -eq 'Start:Company Websites,Complete:Company Websites') 'The main script did not complete the reconciliation job timer.'
+    Assert-CompanyWebsite ($state.CompanyReads -eq 1 -and $state.WebsiteReads -eq 1) 'Destination data was not refreshed once for the reconciliation phase.'
+    Assert-CompanyWebsite ($remoteCompanies['1'].website -eq 'https://portal.solo.com' -and $remoteCompanies['2'].website -eq 'https://acme.com' -and $remoteCompanies['3'].website -eq 'https://www.rootuk.co.uk') 'The real reconciliation job did not fill the expected company homepages.'
+    Assert-CompanyWebsite ($remoteCompanies['6'].website -ceq 'HTTP://WWW.Existing.COM./about?x=1#top' -and $remoteCompanies['15'].website -eq 'https://current.com') 'An existing or newly entered company homepage was overwritten.'
+    Assert-CompanyWebsite ($remoteCompanies['8'].website -eq 'https://newwebsite.co.uk' -and $remoteCompanies['9'].website -eq '' -and @($calls | Where-Object Id -in @(8,9,99)).Count -eq 0) 'A company outside scope or absent from current Hudu data was changed.'
+    Assert-CompanyWebsite ($remoteCompanies['4'].website -eq '' -and $remoteCompanies['5'].website -eq '' -and $remoteCompanies['11'].website -eq 'n/a') 'Ambiguous domains, multiple subdomains, or an invalid existing field were changed.'
+    Assert-CompanyWebsite (@($calls | Where-Object { $_.Action -eq 'New' -and $_.Id -in @(6,15,16) }).Count -eq 0) 'Hostname equivalence or a resumed website caused duplicate creation.'
+    Assert-CompanyWebsite (@($CompanyWebsiteSyncResults | Where-Object CompanyID -eq 2).Count -eq 1 -and @($MatchedCompanies | Where-Object HuduID -eq 2 | Where-Object { $_.HuduCompanyObject.website -eq 'https://acme.com' }).Count -eq 2) 'Merged companies were processed twice or their mappings were not refreshed.'
+    Assert-CompanyWebsite (($MatchedCompanies | Where-Object HuduID -eq 15).HuduCompanyObject.website -eq 'https://current.com') 'A saved company object was retained in place of current Hudu data.'
+    $savedCompanies = @(Get-Content -LiteralPath (Join-Path $Path 'Companies.json') -Raw | ConvertFrom-Json -Depth 30)
+    Assert-CompanyWebsite ($savedCompanies.Count -eq $MatchedCompanies.Count -and @($savedCompanies | Where-Object { -not $_.Matched }).Count -eq 1) 'Saving reconciled mappings discarded unmatched companies.'
+    $audit = Get-Content -LiteralPath (Join-Path $Path 'CompanyWebsiteSync.json') -Raw
+    $auditRows = @($audit | ConvertFrom-Json -Depth 20)
+    $manual = Get-Content -LiteralPath (Join-Path $Path 'ManualActions.json') -Raw
+    Assert-CompanyWebsite ($auditRows.Count -eq 16 -and ($audit + $manual) -notmatch 'NEVER-DISCLOSE|stale-saved') 'The audit lost scoped results or exposed company notes, credentials, or stale URLs.'
+    Assert-CompanyWebsite (@($ManualActions | Where-Object { (Get-HuduCompanyProperty $_ 'ManualActionKey') -eq 'CompanyWebsiteSync:2' }).Count -eq 0 -and @($ManualActions | Where-Object Type -eq Unrelated).Count -eq 1) 'Old review actions were retained or unrelated manual actions were removed.'
+    foreach ($id in @(4,5,11,12,99)) {
+        Assert-CompanyWebsite (@($ManualActions | Where-Object { (Get-HuduCompanyProperty $_ 'ManualActionKey') -eq "CompanyWebsiteSync:$id" }).Count -eq 1) "A review or failure was not recorded for company $id."
+    }
+    if ($ImportEnabled) {
+        Assert-CompanyWebsite (@($remoteWebsites | Where-Object { $_.company_id -eq 7 -and $_.name -eq 'https://newwebsite.co.uk' }).Count -eq 1) 'The company homepage was not created under its own company when another company owned the same domain.'
+        $paused = $MonitoringDisabled.ToString().ToLowerInvariant()
+        $tracking = (-not $MonitoringDisabled).ToString().ToLowerInvariant()
+        foreach ($call in @($calls | Where-Object Action -eq New)) {
+            Assert-CompanyWebsite ($call.Paused -eq $paused -and $call.DNS -eq $paused -and $call.SSL -eq $paused -and $call.Whois -eq $paused -and $call.DMARC -eq $tracking -and $call.DKIM -eq $tracking -and $call.SPF -eq $tracking) 'A new website ignored the monitoring configuration.'
+        }
+    } else {
+        Assert-CompanyWebsite (@($calls | Where-Object Action -eq New).Count -eq 0 -and ($auditRows | Where-Object CompanyID -eq 7).Status -eq 'Skipped') 'ImportDomains=false still created website records.'
+    }
+    if ($Failure) {
+        Assert-CompanyWebsite (($auditRows | Where-Object CompanyID -eq 13).Status -eq 'Failed' -and ($auditRows | Where-Object CompanyID -eq 14).Status -eq 'Failed' -and $remoteCompanies['13'].website -eq '') 'An unsuccessful or invalid API response was treated as success.'
+        Assert-CompanyWebsite (@($syncWarnings).Count -gt 0) 'Failed company or website updates produced no warning.'
+    }
+    $state.Failure = ''
+    $newCallsBefore = @($calls | Where-Object Action -eq New).Count
+    $setCallsBefore = @($calls | Where-Object Action -eq Set).Count
+    . $phase -WarningAction SilentlyContinue 6>$null
+    $expectedRecovery = if ($Failure) { 1 } else { 0 }
+    Assert-CompanyWebsite (@($calls | Where-Object Action -eq Set).Count -eq ($setCallsBefore + $expectedRecovery) -and @($calls | Where-Object Action -eq New).Count -eq ($newCallsBefore + $expectedRecovery)) 'A resume repeated successful writes or failed to retry an unsuccessful update.'
+    Assert-CompanyWebsite (@($ManualActions | Where-Object { (Get-HuduCompanyProperty $_ 'ManualActionKey') -in 'CompanyWebsiteSync:13','CompanyWebsiteSync:14' }).Count -eq 0) 'A recovered company or website retained obsolete review actions.'
+    $callsBefore = $calls.Count
+    . $phase -WarningAction SilentlyContinue 6>$null
+    Assert-CompanyWebsite ($calls.Count -eq $callsBefore -and @($ManualActions | Where-Object { (Get-HuduCompanyProperty $_ 'ManualActionKey') -eq 'CompanyWebsiteSync:4' }).Count -eq 1) 'A completed rerun made more writes or duplicated manual review actions.'
+    Assert-CompanyWebsite ($HuduWebsites.Count -eq $remoteWebsites.Count) 'The current-session website cache lost a created website.'
+    if (-not $Failure -and $ImportEnabled) {
+        $state.FailList = $true
+        . $phase -WarningVariable listingWarnings -WarningAction SilentlyContinue 6>$null
+        Assert-CompanyWebsite ($calls.Count -eq $callsBefore -and $CompanyWebsiteSyncResults[0].Status -eq 'Failed' -and @($listingWarnings).Count -gt 0) 'A failed destination listing made changes or stopped the migration without a review record.'
+        Assert-CompanyWebsite (($jobs | Select-Object -Last 1) -eq 'Complete:Company Websites') 'A failed listing left the migration job running.'
+    }
+}
+
+$tempParent = [IO.Path]::GetFullPath([IO.Path]::GetTempPath())
+$testRoot = Join-Path $tempParent "itglue-company-websites-$([guid]::NewGuid().ToString('N'))"
+try {
+    Invoke-CompanyWebsiteFixture -Path (Join-Path $testRoot 'monitoring-on') -MonitoringDisabled $false
+    Invoke-CompanyWebsiteFixture -Path (Join-Path $testRoot 'monitoring-off') -MonitoringDisabled $true
+    Invoke-CompanyWebsiteFixture -Path (Join-Path $testRoot 'imports-off') -MonitoringDisabled $true -ImportEnabled $false
+    foreach ($failure in 'throw', 'null', 'wrong') {
+        Invoke-CompanyWebsiteFixture -Path (Join-Path $testRoot $failure) -MonitoringDisabled $true -Failure $failure
+    }
+} finally {
+    $resolved = [IO.Path]::GetFullPath($testRoot)
+    if (-not $resolved.StartsWith($tempParent, [StringComparison]::OrdinalIgnoreCase) -or (Split-Path $resolved -Leaf) -notlike 'itglue-company-websites-*') { throw 'Unsafe test cleanup path.' }
+    if (Test-Path -LiteralPath $resolved) { Remove-Item -LiteralPath $resolved -Recurse -Force }
+}
+Write-Output "Passed $checks company website checks (offline; root domains, company matching, scoped writes, monitoring, failures, and resume)."
