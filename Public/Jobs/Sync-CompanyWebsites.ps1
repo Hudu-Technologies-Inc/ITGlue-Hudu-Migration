@@ -4,7 +4,7 @@ param(
     [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$CompanyMappings,
     [object[]]$WebsiteMappings = @(),
     [bool]$CreateMissingWebsites = $true,
-    [bool]$DisableWebsiteMonitoring = $true
+    [bool]$DisableWebsiteMonitoring = $false
 )
 
 . "$PSScriptRoot/../CompanyWebsites.ps1"
