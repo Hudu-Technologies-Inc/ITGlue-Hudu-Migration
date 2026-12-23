@@ -270,11 +270,25 @@ Offline preparation/recovery checks: `pwsh -NoProfile -File tests/ArticleContent
 
 # Advanced / Other Use Cases
 
+## Migration wrap-up reports
+
+Wrap-up saves local HTML and companion CSV files in the migration logs and creates or updates these global Hudu articles:
+
+- **Manual Actions Required Report** (`ManualActions.html` / `ManualActions.csv`).
+- **ITGlue Access Restrictions Report** (`ITGlueAccessReport.html` / `ITGlueAccessReport.csv`).
+- **Public ITGlue Articles Report** (`PublicITGlueArticlesReport.html` / `PublicITGlueArticlesReport.csv`), when migrated public articles are found.
+
+Each article has its CSV attached in Related Files and links to the other reports from the current run. Article placeholders reserve the URLs before final content is published. Local reports link to each other and their CSVs, and remain available if Hudu publication or an attachment upload fails. Reruns reuse the global articles and replace earlier report CSV attachments after the new upload and article update succeed.
+
+The manual-actions report includes legacy screenshot repair guidance when at least 20 missing-image actions have no Amazon S3 source URL. It points to `Private\Repair-ITGlueLegacyStepScreenshots.ps1` and explains that repair requires web access to ITGlue with a valid JWT or authenticated web session. Image validation and upload failures do not count toward this threshold.
+
+Offline report publication and CSV checks: `pwsh -NoProfile -File tests/MigrationReports.Tests.ps1`.
+
 ## ITGlue access restrictions report
 
 Wrap-up creates or updates the global Hudu article **ITGlue Access Restrictions Report**, alongside the public articles report. It lists restricted items, their explicit user/group allowlists, source and destination links, an index of items by user/group, user roles, group members, and group organization access. This reports ITGlue resource restrictions; it does not apply permissions in Hudu or describe sign-in conditional access policies.
 
-Access metadata is included in existing item list/show requests and retained in migration JSON and relation preloads. The only added ITGlue requests are paginated reads of `/users` and `/groups?include=users,organizations`. Their normalized results are cached in `ITGlueAccessDirectory.json` in the current run's migration logs; successful cached directories are reused on resume. The same folder contains `ITGlueAccessReport.html` and `ITGlueAccessReport.json`, including when Hudu article publication fails. Report artifacts contain item metadata and access identities, without password values, notes, or document bodies.
+Access metadata is included in existing item list/show requests and retained in migration JSON and relation preloads. The only added ITGlue requests are paginated reads of `/users` and `/groups?include=users,organizations`. Their normalized results are cached in `ITGlueAccessDirectory.json` in the current run's migration logs; successful cached directories are reused on resume. The same folder contains `ITGlueAccessReport.html`, `ITGlueAccessReport.csv`, and `ITGlueAccessReport.json`, including when Hudu article publication fails. The CSV distinguishes item, user, group, and data gap rows with `RecordType`, with readable names and IDs for allowlists and memberships. Report artifacts contain item metadata and access identities, without password values, notes, or document bodies.
 
 The report matches `group-resource-accesses` relationship pointers to the corresponding included `resource-accesses` records. Successfully migrated embedded passwords link to their parent Hudu asset, labeled **Hudu asset (password field)**. The report job can also reuse saved migration mappings and completed relation preloads outside the original session. Use `-LocalOnly` to skip Hudu article publication and `-ReportOutputPath 'C:\path\review'` to save a separate copy for review.
 

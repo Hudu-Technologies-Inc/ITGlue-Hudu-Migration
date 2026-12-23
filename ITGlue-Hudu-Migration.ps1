@@ -2572,8 +2572,8 @@ if ($true -eq ($shouldRunVaultJob ?? $false)){
     $null = Complete-MigrationJob -Name "Wrap-Up - Archiving Items" -CompletedAt $(Get-Date)
 }
 
-. "$PSScriptRoot\Public\Jobs\Write-PublicITGlueArticlesReport.ps1"
-. "$PSScriptRoot\Public\Jobs\Write-ITGlueAccessReport.ps1" -MigrationLogsPath $MigrationLogs -ApiEndpoint $ITGAPIEndpoint -ApiKey $ITGKey -HuduBaseUrl $HuduBaseDomain -ITGlueBaseUrl $ITGURL
+. "$PSScriptRoot\Public\Jobs\Write-PublicITGlueArticlesReport.ps1" -LocalOnly
+. "$PSScriptRoot\Public\Jobs\Write-ITGlueAccessReport.ps1" -MigrationLogsPath $MigrationLogs -ApiEndpoint $ITGAPIEndpoint -ApiKey $ITGKey -HuduBaseUrl $HuduBaseDomain -ITGlueBaseUrl $ITGURL -LocalOnly
 
 ############################### End ###############################
 
@@ -2660,7 +2660,7 @@ if ($JobDurationReport.Count -gt 0) {
     $JobDurationSummary | Out-File "$MigrationLogs\JobDurations.txt" -Encoding utf8
 }
 $MigrationSummary | Out-File -FilePath "$MigrationLogs\MigrationSummary.txt" -Encoding utf8
-Format-ManualActionsReport -ManualActions $ManualActions -OutputPath "$MigrationLogs\ManualActions.html" -summary $MigrationSummary
+. "$PSScriptRoot\Public\Jobs\Write-MigrationReports.ps1" -MigrationLogsPath $MigrationLogs -HuduBaseUrl $HuduBaseDomain -ManualActions $ManualActions -Summary $MigrationSummary -IncludePublicArticles:($publicArticleReportRows.Count -gt 0)
 Write-Host $MigrationSummary -ForegroundColor DarkCyan
 
 Write-TimedMessage -Message "Press any key to view manual actions" -Timeout 3  -DefaultResponse "continue, view generative Manual Actions webpage, please."

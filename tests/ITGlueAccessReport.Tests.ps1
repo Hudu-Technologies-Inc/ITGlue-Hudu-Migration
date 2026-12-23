@@ -125,32 +125,45 @@ try {
         [CmdletBinding()]param($Name)
         # Never update a customer article that happens to have the same title.
         [pscustomobject]@{id=333;name=$Name;company_id=88}
-        if ($existingArticle) { [pscustomobject]@{article=[pscustomobject]@{id=444;name=$Name;company_id=$null}} }
+        if ($existingArticle) { [pscustomobject]@{article=[pscustomobject]@{id=444;name=$Name;company_id=$null;url='/kb/access-report'}} }
     }
     function New-HuduArticle {
         [CmdletBinding()]param($Name, $Content)
         if ($failHudu) { throw 'Fixture Hudu failure' }
         $writes.Add([pscustomobject]@{Action='New';Id=444;Content=$Content})
+        [pscustomobject]@{article=[pscustomobject]@{id=444;name=$Name;company_id=$null;url='/kb/access-report'}}
     }
     function Set-HuduArticle {
         [CmdletBinding()]param($Id, $Name, $Content)
         if ($failHudu) { throw 'Fixture Hudu failure' }
         $writes.Add([pscustomobject]@{Action='Set';Id=$Id;Content=$Content})
     }
+    $csvUploads = [Collections.Generic.List[object]]::new()
+    function Get-HuduUploads { [CmdletBinding()]param() @() }
+    function New-HuduUpload {
+        [CmdletBinding()]param($FilePath, $uploadable_id, $uploadable_type)
+        $csvUploads.Add([pscustomobject]@{Path=$FilePath;Id=$uploadable_id;Type=$uploadable_type})
+        [pscustomobject]@{upload=[pscustomobject]@{id=(500 + $csvUploads.Count)}}
+    }
     $jobArgs = @{MigrationLogsPath=$testRoot;ApiEndpoint='https://api.fixture.test';ApiKey='fake-key';HuduBaseUrl='https://hudu.fixture.test';ITGlueBaseUrl='https://fixture.itglue.test'}
     . "$repoRoot/Public/Jobs/Write-ITGlueAccessReport.ps1" @jobArgs 6>$null
     $json = Get-Content -LiteralPath (Join-Path $testRoot 'ITGlueAccessReport.json') -Raw
     $report = $json | ConvertFrom-Json -Depth 30
     $html = Get-Content -LiteralPath (Join-Path $testRoot 'ITGlueAccessReport.html') -Raw
-    Assert-AccessReport ($writes.Count -eq 1 -and $writes[0].Action -eq 'New' -and $report.Items.Count -eq 3) 'The report missed an item, conflated type/ID pairs, or updated a customer article.'
+    $csv = Get-Content -LiteralPath (Join-Path $testRoot 'ITGlueAccessReport.csv') -Raw
+    $csvRows = @(Import-Csv -LiteralPath (Join-Path $testRoot 'ITGlueAccessReport.csv'))
+    Assert-AccessReport ($writes.Count -eq 2 -and $writes[0].Action -eq 'New' -and $writes[1].Action -eq 'Set' -and $report.Items.Count -eq 3) 'The report missed an item, conflated type/ID pairs, or updated a customer article.'
+    Assert-AccessReport ($csvUploads.Count -eq 1 -and $csvUploads[0].Id -eq 444 -and $csvUploads[0].Type -eq 'Article') 'The companion CSV was not attached to the report article.'
+    Assert-AccessReport (@($csvRows | Where-Object RecordType -eq Item).Count -eq 3 -and @($csvRows | Where-Object RecordType -eq User).Count -eq 2 -and @($csvRows | Where-Object RecordType -eq Group).Count -eq 1) 'The CSV lost item or directory rows.'
+    Assert-AccessReport (($csvRows | Where-Object { $_.RecordType -eq 'Item' -and $_.ItemType -eq 'Passwords' }).Users -like '*Alice <Ops> Tester*ID 7*' -and ($csvRows | Where-Object RecordType -eq Group).Organizations -eq 'Client & Co (ID 3)') 'The CSV did not flatten access identities or organization memberships.'
     Assert-AccessReport (($report.Items | Where-Object ItemType -eq Documents).AccessStatus -eq 'Unavailable' -and $null -eq ($report.Items | Where-Object ItemType -eq 'Flexible assets').Restricted) 'Missing document lists or older resume metadata were treated as empty/unrestricted.'
     Assert-AccessReport ($html -match 'Alice &lt;Ops&gt; Tester' -and $html -match 'Tier 2 &amp; Support' -and $html -match 'VPN &lt;admin&gt;') 'Item, user, or group HTML was not escaped.'
     Assert-AccessReport ($html -match 'global ITGlue access' -and $html -match 'Document folders are not fetched' -and $html -match 'have not been applied in Hudu' -and $html -match 'unavailable restriction status') 'Coverage gaps or the administrator bypass are absent.'
     Assert-AccessReport ($html -match 'https://hudu.fixture.test/passwords/101' -and $html -match 'https://fixture.itglue.test/3/docs/22') 'Source or destination links were lost.'
-    Assert-AccessReport (($json + $html) -notmatch 'DO-NOT-REPORT|fake-key|x-api-key') 'Item contents or credentials leaked into report artifacts.'
+    Assert-AccessReport (($json + $html + $csv) -notmatch 'DO-NOT-REPORT|fake-key|x-api-key|System.Object\[\]') 'Item contents, credentials, or unreadable arrays leaked into report artifacts.'
     $existingArticle = $true
     . "$repoRoot/Public/Jobs/Write-ITGlueAccessReport.ps1" @jobArgs 6>$null
-    Assert-AccessReport ($writes.Count -eq 2 -and $writes[1].Action -eq 'Set' -and $writes[1].Id -eq 444 -and $requests.Count -eq 3) 'A repeated run duplicated the article or fetched the directories again.'
+    Assert-AccessReport ($writes.Count -eq 3 -and $writes[2].Action -eq 'Set' -and $writes[2].Id -eq 444 -and $requests.Count -eq 3) 'A repeated run duplicated the article or fetched the directories again.'
     # A successful rerun with no restrictions must replace the previous content.
     $fixture.data.attributes.restricted = $false
     $FreshDocuments[0].data.attributes.restricted = $false
