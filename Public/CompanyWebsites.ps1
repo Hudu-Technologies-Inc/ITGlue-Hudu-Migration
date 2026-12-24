@@ -98,6 +98,7 @@ function ConvertTo-HuduCompanyWebsiteAddress {
     if ($uri.HostNameType -eq 'Dns' -and (-not $hostname.Contains('.') -or $hostname.Length -gt 253 -or
         @($hostname.Split('.') | Where-Object { $_ -notmatch '^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$' }).Count -gt 0)) { return $null }
     $root = if ($uri.HostNameType -eq 'Dns') { Get-HuduWebsiteRegisteredDomain -Hostname $hostname -SuffixRules $SuffixRules } else { '' }
+    if ($uri.HostNameType -eq 'Dns' -and -not $root) { return $null }
     $key = $hostname
     # Treat www as an alias only when removing it leaves the registered domain.
     if ($root -and $hostname.StartsWith('www.') -and $hostname.Substring(4) -eq $root) { $key = $root }
