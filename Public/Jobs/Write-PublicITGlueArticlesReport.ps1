@@ -1,3 +1,8 @@
+[CmdletBinding()]
+param([switch]$LocalOnly)
+
+. "$PSScriptRoot\..\MigrationReports.ps1"
+
 function ConvertTo-PublicArticleReportHtml {
     param([AllowNull()]$Value)
 
@@ -46,7 +51,6 @@ function Test-ITGluePublicArticleFlag {
 $publicArticleReportTitle = "Public ITGlue Articles Report"
 $publicArticleReportRows = @()
 $publicArticleReportHtml = $null
-$publicArticleReportHuduArticle = $null
 $articleRelationPreloadPath = Join-Path $migrationlogs "RelationsPreload-Articles.json"
 
 if (Test-Path -LiteralPath $articleRelationPreloadPath -PathType Leaf) {
@@ -93,6 +97,7 @@ $publicArticleReportRows = @(
 )
 
 ConvertTo-Json -InputObject $publicArticleReportRows -Depth 10 | Out-File -LiteralPath (Join-Path $migrationlogs "PublicITGlueArticlesReport.json") -Encoding utf8
+Export-MigrationReportCsv -Rows $publicArticleReportRows -Columns @('CompanyName', 'ArticleName', 'HuduUrl', 'ITGlueUrl', 'ITGlueID', 'HuduID') -Path (Join-Path $migrationlogs 'PublicITGlueArticlesReport.csv')
 
 if ($publicArticleReportRows.Count -eq 0) {
     Write-Host "No public ITGlue article report rows were found. Skipping Hudu report article creation." -ForegroundColor DarkGray
@@ -130,32 +135,10 @@ $($publicArticleTableRows -join [Environment]::NewLine)
 
 $publicArticleReportHtml | Out-File -LiteralPath (Join-Path $migrationlogs "PublicITGlueArticlesReport.html") -Encoding utf8
 
-try {
-    $existingReportCandidates = @(Get-HuduArticles -Name $publicArticleReportTitle)
-    $existingReportArticle = @(
-        $existingReportCandidates |
-            ForEach-Object { $_.articles ?? $_.article ?? $_ } |
-            Where-Object { $_.name -eq $publicArticleReportTitle -and -not $_.company_id }
-    ) | Select-Object -First 1
+if ($LocalOnly) { return }
 
-    if ($existingReportArticle) {
-        $setPublicArticleReportSplat = @{
-            Id      = $existingReportArticle.id
-            Name    = $publicArticleReportTitle
-            Content = $publicArticleReportHtml
-        }
-
-        if ($existingReportArticle.company_id) {
-            $setPublicArticleReportSplat.CompanyId = $existingReportArticle.company_id
-        }
-
-        $publicArticleReportHuduArticle = (Set-HuduArticle @setPublicArticleReportSplat).article ?? $existingReportArticle
-        Write-Host "Updated Hudu public ITGlue articles report: $($publicArticleReportHuduArticle.url ?? $existingReportArticle.url)" -ForegroundColor Cyan
-    } else {
-        $newPublicArticleReport = New-HuduArticle -Name $publicArticleReportTitle -Content $publicArticleReportHtml
-        $publicArticleReportHuduArticle = $newPublicArticleReport.article ?? $newPublicArticleReport
-        Write-Host "Created Hudu public ITGlue articles report: $($publicArticleReportHuduArticle.url)" -ForegroundColor Cyan
-    }
-} catch {
-    Write-Warning "Failed to create or update the Hudu public ITGlue articles report: $($_.Exception.Message)"
-}
+Publish-HuduMigrationReportSet -HuduBaseUrl ($HuduBaseDomain ?? $settings.HuduBaseDomain) -Reports @([pscustomobject]@{
+    Title=$publicArticleReportTitle
+    HtmlPath=(Join-Path $migrationlogs 'PublicITGlueArticlesReport.html')
+    CsvPath=(Join-Path $migrationlogs 'PublicITGlueArticlesReport.csv')
+})

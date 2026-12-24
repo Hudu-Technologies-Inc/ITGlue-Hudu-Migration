@@ -233,6 +233,41 @@ function Get-ITGlueAccessPrincipalLabel {
     return "$name (ID $id)"
 }
 
+function ConvertTo-ITGlueAccessReportCsvRows {
+    param([object[]]$Rows, $Directory, [string[]]$Issues = @(), [string]$HuduBaseUrl)
+    $users = @{}; $groups = @{}; $organizations = @{}
+    foreach ($user in $Directory.Users) { $users[[string]$user.Id] = $user }
+    foreach ($group in $Directory.Groups) { $groups[[string]$group.Id] = $group }
+    foreach ($org in $Directory.Organizations) { $organizations[[string]$org.Id] = $org }
+    foreach ($row in $Rows) {
+        $item = [ordered]@{ RecordType='Item' }
+        foreach ($name in 'CompanyName', 'ItemType', 'ItemName', 'ITGlueID', 'HuduID', 'ITGlueUrl', 'HuduTargetType', 'Restricted', 'AccessStatus', 'UserListAvailable', 'GroupListAvailable', 'UnresolvedAccessCount', 'UnresolvedUserAccessCount', 'UnresolvedGroupAccessCount') {
+            $item[$name] = Get-ITGlueAccessProperty $row $name
+        }
+        $item.HuduUrl = Resolve-MigrationReportUrl -Url $row.HuduUrl -BaseUrl $HuduBaseUrl
+        $item.Users = @($row.Users | ForEach-Object { Get-ITGlueAccessPrincipalLabel -Principal $_ -Kind User -Lookup $users }) -join '; '
+        $item.Groups = @($row.Groups | ForEach-Object { Get-ITGlueAccessPrincipalLabel -Principal $_ -Kind Group -Lookup $groups }) -join '; '
+        [pscustomobject]$item
+    }
+    foreach ($user in $Directory.Users) {
+        [pscustomobject]@{
+            RecordType='User'; PrincipalID=$user.Id; PrincipalName=$user.Name; Email=$user.Email; Role=$user.Role; AllOrganizations=$user.AllOrganizations
+            Groups=(@($Directory.Groups | Where-Object { $_.UserIds -contains $user.Id } | ForEach-Object { Get-ITGlueAccessPrincipalLabel -Principal $_ -Kind Group -Lookup $groups }) -join '; ')
+        }
+    }
+    foreach ($group in $Directory.Groups) {
+        [pscustomobject]@{
+            RecordType='Group'; PrincipalID=$group.Id; PrincipalName=$group.Name; UsersAvailable=$group.UsersAvailable; OrganizationsAvailable=$group.OrganizationsAvailable
+            Members=(@($group.UserIds | ForEach-Object { Get-ITGlueAccessPrincipalLabel -Principal ([pscustomobject]@{Id=$_;Name=''}) -Kind User -Lookup $users }) -join '; ')
+            Organizations=(@($group.OrganizationIds | ForEach-Object {
+                $name = if ($organizations.ContainsKey([string]$_)) { $organizations[[string]$_].Name } else { 'Unresolved organization' }
+                "$name (ID $_)"
+            }) -join '; ')
+        }
+    }
+    foreach ($issue in $Issues) { [pscustomobject]@{ RecordType='Data gap'; Issue=$issue } }
+}
+
 function New-ITGlueAccessReportHtml {
     param([object[]]$Rows, $Directory, [string[]]$Issues = @(), [string]$HuduBaseUrl)
     $users = @{}; $groups = @{}; $organizations = @{}

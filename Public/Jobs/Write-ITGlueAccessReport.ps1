@@ -10,6 +10,7 @@ param(
 )
 
 . "$PSScriptRoot\..\ITGlueAccessReport.ps1"
+. "$PSScriptRoot\..\MigrationReports.ps1"
 
 $accessReportTitle = 'ITGlue Access Restrictions Report'
 $accessReportIssues = [System.Collections.Generic.List[string]]::new()
@@ -171,20 +172,21 @@ $accessReport = [pscustomobject]@{
 $accessReportHtml = New-ITGlueAccessReportHtml -Rows $accessReportRows -Directory $accessReportDirectory -Issues $accessReport.Issues -HuduBaseUrl $HuduBaseUrl
 ConvertTo-Json -InputObject $accessReport -Depth 30 | Out-File -LiteralPath (Join-Path $accessReportOutputPath 'ITGlueAccessReport.json') -Encoding utf8
 $accessReportHtml | Out-File -LiteralPath (Join-Path $accessReportOutputPath 'ITGlueAccessReport.html') -Encoding utf8
+$accessReportCsvRows = @(ConvertTo-ITGlueAccessReportCsvRows -Rows $accessReportRows -Directory $accessReportDirectory -Issues $accessReport.Issues -HuduBaseUrl $HuduBaseUrl)
+Export-MigrationReportCsv -Rows $accessReportCsvRows -Path (Join-Path $accessReportOutputPath 'ITGlueAccessReport.csv') -Columns @(
+    'RecordType', 'CompanyName', 'ItemType', 'ItemName', 'ITGlueID', 'HuduID', 'HuduUrl', 'ITGlueUrl', 'HuduTargetType',
+    'Restricted', 'AccessStatus', 'Users', 'Groups', 'UserListAvailable', 'GroupListAvailable',
+    'UnresolvedAccessCount', 'UnresolvedUserAccessCount', 'UnresolvedGroupAccessCount',
+    'PrincipalID', 'PrincipalName', 'Email', 'Role', 'AllOrganizations', 'Members', 'Organizations', 'UsersAvailable', 'OrganizationsAvailable', 'Issue'
+)
 
 if ($LocalOnly) {
     Write-Host "Saved local ITGlue access report to $accessReportOutputPath" -ForegroundColor Cyan
     return
 }
 
-try {
-    $existing = @(Get-HuduArticles -Name $accessReportTitle -ErrorAction Stop | ForEach-Object {
-        $article = (Get-ITGlueAccessProperty $_ 'articles') ?? (Get-ITGlueAccessProperty $_ 'article') ?? $_
-        $article
-    } | Where-Object { $_.name -eq $accessReportTitle -and -not (Get-ITGlueAccessProperty $_ 'company_id') }) | Select-Object -First 1
-    if ($existing) { $null = Set-HuduArticle -Id $existing.id -Name $accessReportTitle -Content $accessReportHtml -ErrorAction Stop }
-    else { $null = New-HuduArticle -Name $accessReportTitle -Content $accessReportHtml -ErrorAction Stop }
-    Write-Host "Created or updated Hudu report: $accessReportTitle" -ForegroundColor Cyan
-} catch {
-    Write-Warning "Could not create or update the Hudu access report. Local HTML and JSON reports were saved. $($_.Exception.Message)"
-}
+Publish-HuduMigrationReportSet -HuduBaseUrl $HuduBaseUrl -Reports @([pscustomobject]@{
+    Title=$accessReportTitle
+    HtmlPath=(Join-Path $accessReportOutputPath 'ITGlueAccessReport.html')
+    CsvPath=(Join-Path $accessReportOutputPath 'ITGlueAccessReport.csv')
+})
