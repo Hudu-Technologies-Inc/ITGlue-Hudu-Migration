@@ -33,7 +33,7 @@ $AttachmentUrlMap = $AttachmentUrlMap ?? @{}
 $ITGlueAttachmentCache = @{}
 $HuduUploadLookup = $HuduUploadLookup ?? @{}
 $HuduUploadLookupLoaded = $HuduUploadLookupLoaded ?? $false
-$MaxHuduUploadBytes = 100MB
+$MaxHuduUploadBytes = $MaxHuduUploadBytes ?? 100MB
 
 if (-not (Get-Variable -Name ManualActions -Scope Local -ErrorAction Ignore)) {
     if (Test-Path -LiteralPath "$MigrationLogs\ManualActions.json") {
@@ -488,7 +488,7 @@ param(
                 } #>
                 if ($FoundFile.Length -gt $MaxHuduUploadBytes) {
                     $fileSize = Format-FileSize -Bytes $FoundFile.Length
-                    Write-Warning "Skipping $($FoundFile.name) because it is larger than 100 MB ($fileSize). Added to manual actions."
+                    Write-Warning "Skipping $($FoundFile.name) because it is larger than $($MaxHuduUploadBytes / 1MB) MB ($fileSize). Added to manual actions."
                     Add-OversizedAttachmentManualAction -FoundFile $FoundFile -FoundAsset $FoundAsset -UploadType $UploadType
                     [PSCustomObject]@{
                         URL                    = $null
@@ -498,7 +498,7 @@ param(
                         Uploadable_ID          = $FoundAsset.HuduID
                         Uploadable_Type        = $UploadType
                         FilePath               = $FoundFile.fullname
-                        status                 = "SKIPPED: Attachment is larger than 100 MB ($fileSize)"
+                        status                 = "SKIPPED: Attachment is larger than $($MaxHuduUploadBytes / 1MB) MB ($fileSize)"
                     }
                     continue
                 }
@@ -682,7 +682,7 @@ if ($CSVMapping) {
                     $HuduAssetName = $ITGlueAssets |Where-Object {$_.itgid -eq $record.id}  |Select-Object -ExpandProperty Name
                     if ($FileToUpload.Length -gt $MaxHuduUploadBytes) {
                         $fileSize = Format-FileSize -Bytes $FileToUpload.Length
-                        Write-Warning "Skipping CSV mapped attachment '$($FileToUpload.Name)' because it is larger than 100 MB ($fileSize). Added to manual actions."
+                        Write-Warning "Skipping CSV mapped attachment '$($FileToUpload.Name)' because it is larger than $($MaxHuduUploadBytes / 1MB) MB ($fileSize). Added to manual actions."
                         Add-OversizedAttachmentManualAction -FoundFile $FileToUpload -FoundAsset ([pscustomobject]@{
                             Name       = $HuduAssetName
                             HuduID     = $HuduAssetID
