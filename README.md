@@ -270,11 +270,45 @@ Offline preparation/recovery checks: `pwsh -NoProfile -File tests/ArticleContent
 
 # Advanced / Other Use Cases
 
+## Live migration status in central KB
+
+Once safety checks pass, the migration creates and pins a global article named **ITGlue Migration Status**. It updates as enabled stages start, showing the current task, stages completed in this run, elapsed time, and the existing approximate duration/completion estimate. Each update includes its timestamp and reminds users to keep integrations disabled and avoid editing data until the migration operator confirms it is safe.
+
+The temporary notice is removed after wrap-up reports are published. If the migration is interrupted, the notice remains and is reused on the next run; same-named customer articles and unrelated global articles are preserved. Publication, pinning, and cleanup failures produce warnings without stopping migration processing. Elapsed time is a snapshot at the last stage update, not a continuously refreshed timer.
+
+Offline status and lifecycle checks: `pwsh -NoProfile -File tests/MigrationStatus.Tests.ps1`.
+
+## Company websites and icons
+
+After website import, including on resumed runs, the migration reconciles company website fields with their Hudu Websites records. It uses fresh Hudu data and only processes companies in the migration scope.
+
+For a company with a blank website field, candidates must be recorded under that company's mapped ITGlue organization and match an active Website owned by the destination Hudu company. Pre-existing Hudu websites without ITGlue ownership metadata are excluded. One distinct eligible website is used directly. With several candidates, subdomains are excluded (a `www` alias counts as its root domain). If one root domain remains, it is used. With multiple root domains, a unique close match to the company name is chosen, ignoring punctuation and common legal suffixes. Name matching only ranks recorded source domains; it never invents a domain or promotes a subdomain to an unrecorded parent. Ambiguous or weak matches, and collections containing only subdomains, leave the company unchanged. Website enrichment is optional and does not add manual actions. Existing company website fields are preserved.
+
+When a company's website field has no corresponding Hudu Website, the migration adds a website record under that company. This existence check includes archived records and websites without ITGlue mappings. Host matching ignores HTTP versus HTTPS, paths, trailing dots, and root-domain `www` aliases, so formatting differences do not create duplicates. Creation follows `ImportDomains` and `DisableWebsiteMonitoring`, including the advanced monitoring flags. Domain activity is not checked.
+
+Decisions, source ITGlue organization/domain IDs for filled homepages, and created website IDs are saved in `CompanyWebsiteSync.json`; company mappings are updated for resume. API failures produce warnings, while unresolved choices remain in this audit log. Older website-enrichment manual actions are cleared when this phase runs. Root-domain detection uses the ICANN section of the [Public Suffix List](https://publicsuffix.org/list/), including country suffixes such as `co.uk`. The migration downloads it from the official HTTPS endpoint, with redirects disabled, and caches validated rules under `%LOCALAPPDATA%\ITGlue-Hudu-Migration`. Refreshes are attempted at most once daily. A failed or invalid download retains the last valid cache; without usable rules, optional website enrichment is skipped. The cache retains the source version and MPL 2.0 notice; no `.dat` file is bundled with the project.
+
+Offline reconciliation checks: `pwsh -NoProfile -File tests/CompanyWebsites.Tests.ps1`.
+
+## Migration wrap-up reports
+
+Wrap-up saves local HTML and companion CSV files in the migration logs and creates or updates these global Hudu articles:
+
+- **Manual Actions Required Report** (`ManualActions.html` / `ManualActions.csv`).
+- **ITGlue Access Restrictions Report** (`ITGlueAccessReport.html` / `ITGlueAccessReport.csv`).
+- **Public ITGlue Articles Report** (`PublicITGlueArticlesReport.html` / `PublicITGlueArticlesReport.csv`), when migrated public articles are found.
+
+Each article has its CSV attached in Related Files and links to the other reports from the current run. Article placeholders reserve the URLs before final content is published. Local reports link to each other and their CSVs, and remain available if Hudu publication or an attachment upload fails. Reruns reuse the global articles and replace earlier report CSV attachments after the new upload and article update succeed.
+
+The manual-actions report includes legacy screenshot repair guidance when at least 20 missing-image actions have no Amazon S3 source URL. The conditional note identifies the optional repair tool and its web-access requirement. Image validation and upload failures do not count toward this threshold.
+
+Offline report publication and CSV checks: `pwsh -NoProfile -File tests/MigrationReports.Tests.ps1`.
+
 ## ITGlue access restrictions report
 
 Wrap-up creates or updates the global Hudu article **ITGlue Access Restrictions Report**, alongside the public articles report. It lists restricted items, their explicit user/group allowlists, source and destination links, an index of items by user/group, user roles, group members, and group organization access. This reports ITGlue resource restrictions; it does not apply permissions in Hudu or describe sign-in conditional access policies.
 
-Access metadata is included in existing item list/show requests and retained in migration JSON and relation preloads. The only added ITGlue requests are paginated reads of `/users` and `/groups?include=users,organizations`. Their normalized results are cached in `ITGlueAccessDirectory.json` in the current run's migration logs; successful cached directories are reused on resume. The same folder contains `ITGlueAccessReport.html` and `ITGlueAccessReport.json`, including when Hudu article publication fails. Report artifacts contain item metadata and access identities, without password values, notes, or document bodies.
+Access metadata is included in existing item list/show requests and retained in migration JSON and relation preloads. The only added ITGlue requests are paginated reads of `/users` and `/groups?include=users,organizations`. Their normalized results are cached in `ITGlueAccessDirectory.json` in the current run's migration logs; successful cached directories are reused on resume. The same folder contains `ITGlueAccessReport.html`, `ITGlueAccessReport.csv`, and `ITGlueAccessReport.json`, including when Hudu article publication fails. The CSV distinguishes item, user, group, and data gap rows with `RecordType`, with readable names and IDs for allowlists and memberships. Report artifacts contain item metadata and access identities, without password values, notes, or document bodies.
 
 The report matches `group-resource-accesses` relationship pointers to the corresponding included `resource-accesses` records. Successfully migrated embedded passwords link to their parent Hudu asset, labeled **Hudu asset (password field)**. The report job can also reuse saved migration mappings and completed relation preloads outside the original session. Use `-LocalOnly` to skip Hudu article publication and `-ReportOutputPath 'C:\path\review'` to save a separate copy for review.
 

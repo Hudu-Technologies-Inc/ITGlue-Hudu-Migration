@@ -77,6 +77,7 @@ Assert-LinkOrchestration ($AttachmentUrlMapForReplacement.source -eq 'target' -a
             }
             function Write-TimedMessage { param($Timeout, $Message, $DefaultResponse) }
             $DisableWebsiteMonitoring = $failCommit
+            $ImportFlexibleAssets = $true; $ImportArticles = $true
             $MatchedWebsites = @(@{ HuduObject = @{ id = 2 } })
             $ManualActions = @(@{ Type = 'offline test' })
             # Deliberately leave LinkReplacementJobPublicRoot/ProjectRoot unset:

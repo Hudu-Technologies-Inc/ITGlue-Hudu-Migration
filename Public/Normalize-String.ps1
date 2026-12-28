@@ -377,8 +377,11 @@ function Format-ManualActionsReport {
     param(
         [System.Collections.ArrayList]$ManualActions,
         [string]$OutputPath = "ManualActions.html",
-        [string]$Summary
+        [string]$Summary,
+        [string]$HuduBaseUrl
     )
+
+    if (-not $HuduBaseUrl) { $HuduBaseUrl = Get-Variable -Name HuduBaseDomain -ValueOnly -ErrorAction Ignore }
 
     function ConvertTo-ReportHtml {
         param([AllowNull()]$Value)
@@ -405,9 +408,9 @@ function Format-ManualActionsReport {
 
         if ([string]::IsNullOrWhiteSpace($Url)) { return "" }
         if ($Url -match '^https?://') { return $Url }
-        if ([string]::IsNullOrWhiteSpace($HuduBaseDomain)) { return $Url }
+        if ([string]::IsNullOrWhiteSpace($HuduBaseUrl)) { return $Url }
 
-        return "$($HuduBaseDomain.TrimEnd('/'))/$($Url.TrimStart('/'))"
+        return "$($HuduBaseUrl.TrimEnd('/'))/$($Url.TrimStart('/'))"
     }
 
     function New-ReportLink {
@@ -440,6 +443,22 @@ function Format-ManualActionsReport {
     }
 
     $manualActionItems = @($ManualActions | Where-Object { $null -ne $_ })
+    $missingNonAmazonImageCount = 0
+    foreach ($item in $manualActionItems) {
+        if ((Get-ManualActionType $item) -ne 'Article - Image' -and -not ($item.Asset_Type -eq 'Article' -and $item.Field_Name -eq 'Image')) { continue }
+        $problem = "$($item.Notes) $($item.Problem)"
+        if ($problem -notmatch '(?i)(missing.*image|image.*missing|file not found|not included.*export)') { continue }
+        $sourceText = [System.Net.WebUtility]::HtmlDecode((@($item.ImageSources) + @($item.Data, $item.Action, $item.Notes) -join ' '))
+        $amazonSource = $false
+        foreach ($match in [regex]::Matches($sourceText, '(?i)(?:https?:)?//[^"''<>\s]+')) {
+            $sourceUrl = if ($match.Value.StartsWith('//')) { 'https:' + $match.Value } else { $match.Value }
+            $sourceUri = $null
+            if ([uri]::TryCreate($sourceUrl, [UriKind]::Absolute, [ref]$sourceUri) -and
+                ($sourceUri.Host -match '(^|\.)amazonaws\.com(\.cn)?$')) { $amazonSource = $true; break }
+        }
+        if (-not $amazonSource) { $missingNonAmazonImageCount++ }
+        if ($missingNonAmazonImageCount -ge 20) { break }
+    }
 
     foreach ($item in $manualActionItems) {
         $absoluteHuduUrl = ConvertTo-AbsoluteReportUrl $item.Hudu_URL
@@ -716,6 +735,12 @@ function Format-ManualActionsReport {
     [void]$builder.AppendLine('      <h2>Migration Summary</h2>')
     [void]$builder.AppendLine("      <pre>$summaryHtml</pre>")
     [void]$builder.AppendLine('    </section>')
+    if ($missingNonAmazonImageCount -ge 20) {
+        [void]$builder.AppendLine('    <section class="summary">')
+        [void]$builder.AppendLine('      <h2>Missing screenshots</h2>')
+        [void]$builder.AppendLine('      <p>Missing legacy step screenshots that were not included in your export and do not use Amazon S3 URLs can usually be recovered with <code>Private\Repair-ITGlueLegacyStepScreenshots.ps1</code>. This repair requires web access to ITGlue and a valid ITGlue JWT or an authenticated web session.</p>')
+        [void]$builder.AppendLine('    </section>')
+    }
     [void]$builder.AppendLine('    <section>')
     [void]$builder.AppendLine('      <div class="section-title">')
     [void]$builder.AppendLine('        <h2>Manual Actions</h2>')

@@ -25,11 +25,14 @@ function Format-MigrationJobDuration {
 }
 
 function Start-MigrationJob {
+    [CmdletBinding()]
     param(
         [Parameter(Mandatory)]
         [string]$Name,
 
-        [datetime]$StartedAt = (Get-Date)
+        [datetime]$StartedAt = (Get-Date),
+
+        [bool]$Enabled = $true
     )
 
     Initialize-MigrationJobTimeline
@@ -50,10 +53,15 @@ function Start-MigrationJob {
         FinishedAt = $null
         Duration   = $null
         Status     = 'Running'
+        Enabled    = $Enabled
     }
 
     $script:JobStartTime[$Name] = $StartedAt
     $null = $script:MigrationJobTimeline.Add($newJob)
+    $statusState = Get-Variable -Name MigrationStatusArticle -ValueOnly -ErrorAction Ignore
+    if ($Enabled -and $statusState -is [hashtable] -and $statusState.Active -and (Get-Command Update-HuduMigrationStatus -ErrorAction Ignore)) {
+        $null = Update-HuduMigrationStatus -State $statusState -CurrentTask $Name -Timeline @($script:MigrationJobTimeline) -UpdatedAt $StartedAt
+    }
     $newJob
 }
 
