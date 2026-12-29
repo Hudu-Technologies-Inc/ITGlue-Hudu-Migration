@@ -66,8 +66,10 @@ and version-aware validation. See [numeric field mapping and validation](docs/Nu
 for currency overrides, manual-review behavior, and HuduAPI module recommendations.
 
 ## What the script does not migrate:
-- Permissions (Folders, Companies, Passwords, KBs, etc.)
-- share links- you'll have to enable those on the Hudu side and get the new links shared out.
+- Permissions (Folders, Companies, Passwords, KBs, etc.) for safety reasons*
+- share links- you'll have to manually enable those on the Hudu side for safety reasons*
+
+*an article placed in Central KB for shared articles and itglue objects conditional access policies. It contains links to objects and articles on both sides for easy evaluation. A platform migration is an ideal time to re-evaluate access policies and some companies have shared items they didnt realize are shared.
 
 
 ## What you'll need
