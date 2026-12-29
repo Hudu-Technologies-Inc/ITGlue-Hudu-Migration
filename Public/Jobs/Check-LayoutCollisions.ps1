@@ -145,7 +145,36 @@ if (@($PreflightOutlierTargetLayouts).Count -gt 0) {
     }
 }
 
-$plannedLayoutTargets = @($PreflightFlexibleTargetLayouts) + @($PreflightConfigurationTargetLayouts) + @($PreflightOutlierTargetLayouts)
+$PreflightCertificateTargetLayouts = @()
+$certificatePreflightMode = Get-Variable CertificatesAsAssets -ValueOnly -ErrorAction Ignore
+$certificatePreflightVersion = Get-Variable CurrentVersion -ValueOnly -ErrorAction Ignore
+if ((Get-Variable ImportDomains -ValueOnly -ErrorAction Ignore) -eq $true -and $certificatePreflightMode -ne $false -and
+    $certificatePreflightVersion -and [version]$certificatePreflightVersion -ge [version]'2.51.0') {
+    $PreflightCertificateTargetLayouts = @([pscustomobject]@{SourceType='Certificates';SourceName='Certificates';TargetName='Certificates';SourceId=$null})
+    try {
+        $certificateLayoutPath = Join-Path $MigrationLogs 'CertificateAssetLayout.json'
+        $certificateSavedLayout = if (Test-Path -LiteralPath $certificateLayoutPath) { @(Get-Content -LiteralPath $certificateLayoutPath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop)[0] } else { $null }
+        $PreflightHuduLayouts = $PreflightHuduLayouts ?? $(Get-HuduAssetLayouts -ErrorAction Stop)
+        $certificateOtherLayouts = @($PreflightHuduLayouts | Where-Object {
+            -not ($certificateSavedLayout -and $certificateSavedLayout.Name -eq 'Certificates' -and
+                [string]$_.id -eq [string]$certificateSavedLayout.ID -and $_.name.Trim() -ieq 'Certificates')
+        })
+        if ($certificateSavedLayout -and @($PreflightHuduLayouts | Where-Object { [string]$_.id -eq [string]$certificateSavedLayout.ID -and $_.name.Trim() -ieq 'Certificates' }).Count -ne 1) {
+            throw 'The saved Certificates layout is missing or renamed.'
+        }
+        $certificateCollisionCheck = Test-HuduAssetLayoutTargetNameCollision -TargetLayouts $PreflightCertificateTargetLayouts `
+            -HuduAssetLayouts $certificateOtherLayouts -HuduBaseUrl $HuduBaseDomain -Detailed
+        if (-not $certificateCollisionCheck.Success) {
+            $PreflightCollisionFound = $true
+            Write-Host 'Certificates layout collision: rename the existing layout or set CertificatesAsAssets to false.' -ForegroundColor Red
+        }
+    } catch {
+        $PreflightCollisionFound = $true
+        Write-Warning 'Certificate layout ownership could not be verified; resolve its saved layout mapping before migrating.'
+    }
+}
+
+$plannedLayoutTargets = @($PreflightFlexibleTargetLayouts) + @($PreflightConfigurationTargetLayouts) + @($PreflightOutlierTargetLayouts) + @($PreflightCertificateTargetLayouts)
 $plannedTargetCollisions = $plannedLayoutTargets |
     Where-Object { -not [string]::IsNullOrWhiteSpace($_.TargetName) } |
     Group-Object { $_.TargetName.Trim().ToLowerInvariant() } |

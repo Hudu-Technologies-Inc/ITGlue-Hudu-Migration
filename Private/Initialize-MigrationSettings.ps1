@@ -10,7 +10,7 @@ function Initialize-MigrationSettings {
             $Settings.PSObject.Properties.Remove($name)
         }
     }
-    foreach ($name in @('IncludeITGlueID', 'SplitConfigurationsByKind')) {
+    foreach ($name in @('IncludeITGlueID', 'SplitConfigurationsByKind', 'CertificatesAsAssets')) {
         if ($Settings -is [System.Collections.IDictionary]) {
             if ($null -eq $Settings[$name]) {
                 $Settings[$name] = $true

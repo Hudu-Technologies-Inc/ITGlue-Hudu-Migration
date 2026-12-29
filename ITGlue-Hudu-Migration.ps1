@@ -133,6 +133,7 @@ $huduCoreFeatureCheck = Test-HuduMigrationCoreFeatureAvailability `
     -ImportPasswordFolders $importPasswordFolders `
     -ImportChecklists $importChecklists `
     -ImportConfigInterfaces $ImportConfigInterfaces `
+    -AdditionalRequiredFeatures @($(if ($ImportDomains -eq $true -and $CertificatesAsAssets -and $CurrentVersion -ge [version]'2.51.0') { 'Asset' })) `
     -Detailed
 
 foreach ($featureCheck in @($huduCoreFeatureCheck.Features)) {
@@ -694,7 +695,7 @@ try {
         . "$PSScriptRoot\Public\Jobs\Sync-Certificates.ps1" `
             -CsvPath (Join-Path $ITGlueExportPath 'ssl-certificates.csv') -MigrationLogsPath $MigrationLogs `
             -CompanyMappings @($CompaniesToMigrate) -SourceOrganizations @(Import-Csv -LiteralPath (Join-Path $ITGlueExportPath 'organizations.csv') -ErrorAction Stop) `
-            -HuduVersion $CurrentVersion -ImportDomains:($ImportDomains -eq $true) -DisableWebsiteMonitoring:($DisableWebsiteMonitoring -eq $true)
+            -HuduVersion $CurrentVersion -ImportDomains:($ImportDomains -eq $true) -DisableWebsiteMonitoring:($DisableWebsiteMonitoring -eq $true) -CertificatesAsAssets:$CertificatesAsAssets
     } else { Write-Host 'Certificate import skipped: requires ImportDomains and Hudu 2.51.0 or later.' }
 } catch {
     Write-Warning 'Certificate import did not finish. Check the export, HuduAPI manual SSL support, and Certificates.json; migration will continue. The certificate job can be rerun independently.'
@@ -2662,7 +2663,8 @@ $migratedItems = [ordered]@{
     'Companies Migrated'                         = Get-SafeCount $($MatchedCompanies | where-object {[int]($_.HuduID) -gt 0})
     'Locations Migrated'                         = Get-SafeCount $($MatchedLocations | where-object {[int]($_.HuduID) -gt 0})
     'Websites Migrated'                          = Get-SafeCount $($MatchedWebsites | where-object {[int]($_.HuduID) -gt 0})
-    'Certificates Migrated'                      = Get-SafeCount @($CertificateMigrationResults | Where-Object { (Get-HuduCompanyProperty $_ 'SSLStatus') -eq 'Imported' -or (Get-HuduCompanyProperty $_ 'ArchiveStatus') -eq 'Imported' })
+    'Certificates Migrated'                      = Get-SafeCount @($CertificateMigrationResults | Where-Object { (Get-HuduCompanyProperty $_ 'SSLStatus') -eq 'Imported' -or (Get-HuduCompanyProperty $_ 'ArchiveStatus') -eq 'Imported' -or ((Get-HuduCompanyProperty $_ 'AssetStatus') -eq 'Imported' -and (Get-HuduCompanyProperty $_ 'HasCertificateMaterial')) })
+    'Certificate Assets Migrated'                = Get-SafeCount @($CertificateMigrationResults | Where-Object AssetStatus -eq Imported)
     'SSL Certificates Imported'                  = Get-SafeCount @($CertificateMigrationResults | Where-Object SSLStatus -eq Imported)
     'Certificate Private Keys Migrated'          = Get-SafeCount @($CertificateMigrationResults | Where-Object KeyStatus -eq Imported)
     'Company Website Fields Filled'              = Get-SafeCount @($CompanyWebsiteSyncResults | Where-Object Status -eq UpdatedCompany)

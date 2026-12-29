@@ -3,11 +3,25 @@
 function New-MigrationLayoutFields {
     param(
         [Parameter(Mandatory)]
-        [ValidateSet('Locations', 'Configurations', 'Contacts', 'FlexibleAssets')]
+        [ValidateSet('Locations', 'Configurations', 'Contacts', 'FlexibleAssets', 'Certificates')]
         [string]$LayoutType
     )
 
     switch ($LayoutType) {
+        'Certificates' {
+            $position = 0
+            foreach ($group in @(
+                @{Type='Password';Labels=@('Certificate','Private Key','Intermediate Chain','Certificate Signing Request')}
+                @{Type='Date';Labels=@('Issued At','Expires At')}
+                @{Type='Text';Labels=@('Host','Common Name','Subject','Organizational Unit','Issuer','Serial Number','Certificate Type','Public Key Algorithm','Signature Algorithm','Subject Alternative Names','Certificate SHA256','ITGlue ID','Source Fingerprint')}
+            )) {
+                foreach ($label in $group.Labels) {
+                    $position++
+                    @{label=$label;field_type=$group.Type;position=$position;show_in_list=($label -in @('Expires At','Certificate Type','Common Name'));expiration=($label -eq 'Expires At')}
+                }
+            }
+            return
+        }
         'Locations' {
             return @(
                 @{
