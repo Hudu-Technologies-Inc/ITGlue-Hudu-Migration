@@ -40,7 +40,7 @@ You'll want to make sure your Hudu instance is prepared for migration and that t
 - Contacts
 - Locations
 - Configurations
-- Domains
+- Domains/websites
 - Flexible Asset Layouts
 - Flexible Assets
 - Documents with folder structure
@@ -80,7 +80,7 @@ for currency overrides, manual-review behavior, and HuduAPI module recommendatio
 
 # My ITGlue URL?
 
-Note- since CName-pointed itglue custom domains are now-discuraged, if you are using a custom domain for your ITglue instance, be sure to use that for your itglue url when asked or filling out environment variables in GUI or file.
+If you are using a custom domain for your ITglue instance, be sure to use that for your itglue url when asked or filling out environment variables in GUI or file.
 
 Both `ITGAPIEndpoint` and `ITGURL` can be omitted, set to `$null`, or left blank. Initialization validates the API region through organizations, then derives the tenant URL from a contact's `attributes.resource-url`, keeping only the scheme and host. If contacts are unavailable or provide no usable resource URL, locations are checked next. Resolved settings are saved before starting exports. A supplied tenant URL is preserved. If neither contacts nor locations provide a usable resource URL, interactive runs ask for the tenant URL; unattended runs require `ITGURL` to be supplied.
 
@@ -278,7 +278,7 @@ The temporary notice is removed after wrap-up reports are published. If the migr
 
 Offline status and lifecycle checks: `pwsh -NoProfile -File tests/MigrationStatus.Tests.ps1`.
 
-## Company websites and icons
+## Company websites/domains and icons
 
 After website import, including on resumed runs, the migration reconciles company website fields with their Hudu Websites records. It uses fresh Hudu data and only processes companies in the migration scope.
 
