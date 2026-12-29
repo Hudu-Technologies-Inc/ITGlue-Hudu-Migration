@@ -3,7 +3,14 @@
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path $PSScriptRoot -Parent
-. "$repoRoot/Public/Certificates.ps1"
+. "$repoRoot/Public/CompanyMatching.ps1"
+# Load the job's helper definitions without executing the migration.
+$tokens=$null; $parseErrors=$null
+$jobAst=[Management.Automation.Language.Parser]::ParseFile("$repoRoot/Public/Jobs/Sync-Certificates.ps1", [ref]$tokens, [ref]$parseErrors)
+if ($parseErrors.Count) { throw 'The certificate job failed to parse.' }
+foreach ($definition in $jobAst.EndBlock.Statements | Where-Object { $_ -is [Management.Automation.Language.FunctionDefinitionAst] }) {
+    . ([scriptblock]::Create($definition.Extent.Text))
+}
 $checks = 0
 function Assert-Certificate {
     param([bool]$Condition, [string]$Message)
@@ -54,25 +61,31 @@ foreach ($case in @(
     Assert-Certificate ($item.Status -eq 'Ready' -and $item.Website -eq $expected) "Host planning failed for $expected."
 }
 $item = Get-ITGlueCertificatePlan (New-CertificateFixture -CA)
-Assert-Certificate ($item.Status -eq 'Review' -and $item.Reason -like 'CA certificate*') 'CA certificate was accepted.'
+Assert-Certificate ($item.Status -eq 'Ready') 'CA certificate was excluded locally.'
 foreach ($purpose in @('1.3.6.1.5.5.7.3.2','1.3.6.1.5.5.7.3.3','1.3.6.1.5.5.7.3.4')) {
-    Assert-Certificate ((Get-ITGlueCertificatePlan (New-CertificateFixture -Purpose $purpose)).Status -eq 'Review') 'Non-server EKU was accepted.'
+    Assert-Certificate ((Get-ITGlueCertificatePlan (New-CertificateFixture -Purpose $purpose)).Status -eq 'Ready') 'Non-server EKU was excluded locally.'
 }
 Assert-Certificate ((Get-ITGlueCertificatePlan (New-CertificateFixture -Purpose '')).Status -eq 'Ready') 'Unrestricted EKU was rejected.'
 Assert-Certificate ((Get-ITGlueCertificatePlan (New-CertificateFixture -Expired)).Reason -like '*expired*') 'Expired certificate was not retained/flagged.'
-Assert-Certificate ((Get-ITGlueCertificatePlan (New-CertificateFixture -CommonName 'Display Name' -Names @('a.example.com','b.example.com'))).Status -eq 'Review') 'Ambiguous SAN selection was accepted.'
+Assert-Certificate ((Get-ITGlueCertificatePlan (New-CertificateFixture -CommonName 'Display Name' -Names @('a.example.com','b.example.com'))).Website -eq 'https://a.example.com') 'A multiple-SAN certificate was excluded.'
 $bad = $server.PSObject.Copy(); $bad.host='wrong.example.com'
-Assert-Certificate ((Get-ITGlueCertificatePlan $bad).Status -eq 'Review') 'Hostname mismatch was accepted.'
+Assert-Certificate ((Get-ITGlueCertificatePlan $bad).Website -eq 'https://wrong.example.com') 'Exported mismatched hostname was excluded.'
+foreach ($address in @('https://1.1.1.1','https://switch-01')) {
+    $bad.host=$address
+    Assert-Certificate ((Get-ITGlueCertificatePlan $bad).Website -eq $address) 'IP/device website address was discarded.'
+}
 $bad = $server.PSObject.Copy(); $bad.certificate='not PEM'
-Assert-Certificate ((Get-ITGlueCertificatePlan $bad).Status -eq 'Review') 'Invalid PEM was accepted.'
+Assert-Certificate ((Get-ITGlueCertificatePlan $bad).Status -eq 'Ready') 'Unparseable PEM was excluded locally.'
 $bad.certificate = $server.certificate + "`n" + $server.private_key
-Assert-Certificate ((Get-ITGlueCertificatePlan $bad).Reason -like '*private key*') 'Combined private key leaked into SSL input.'
+Assert-Certificate ((Get-ITGlueCertificatePlan $bad).Status -eq 'Ready') 'Combined PEM was excluded.'
+$material=Get-ITGlueCertificateMaterial $bad
+Assert-Certificate ($material.Certificate -notlike '*PRIVATE KEY*' -and $material.PrivateKey -ceq $server.private_key) 'Combined private key was not separated.'
 foreach ($value in @('user:password@example.com','https://user:password@example.com','ftp://example.com','a..com','-bad.com','example.com/path','*.')) {
     Assert-Certificate ($null -eq (ConvertTo-HuduCertificateAddress $value)) "Invalid URL was accepted: $value."
 }
 
 $script:sites = @(); $script:keys = @(); $script:relations = @(); $script:writes = 0; $script:reads = 0
-$script:failWebsite = $false; $script:failKey = $false; $script:failRelation = $false; $script:partialRead = $false
+$script:failWebsite = $false; $script:failKey = $false; $script:failRelation = $false; $script:partialRead = $false; $script:failArchive = $false; $script:failAllWebsites = $false; $script:nextSiteID=100
 function Get-HuduWebsites {
     [CmdletBinding()]param()
     $script:reads++
@@ -81,15 +94,17 @@ function Get-HuduWebsites {
 }
 function New-HuduWebsite {
     [CmdletBinding()]param($CompanyId,$Name,$TrackingMode,$ManualSSL,$SSLCertificate,$DisableUptime,$DisableDNS,$DisableSSL,$DisableWhois,$EnableDMARC,$EnableDKIM,$EnableSPF,$Paused,$Notes)
-    if ($script:failWebsite) { throw "API rejected $SSLCertificate" }
+    if ($script:failAllWebsites -or ($script:failWebsite -and $ManualSSL)) { throw "API rejected $SSLCertificate" }
     Assert-Certificate ($SSLCertificate -notlike '*PRIVATE KEY*') 'SSL API received private key.'
     $script:writes++
-    $site=[pscustomobject]@{id=($script:sites.Count+100);company_id=$CompanyId;name=$Name;notes=$Notes;manual_ssl=$ManualSSL;tracking_mode=$TrackingMode;archived=$false;disable_ssl=$DisableSSL;disable_dns=$DisableDNS;disable_uptime=$DisableUptime;paused=$Paused}
+    $script:nextSiteID++
+    $site=[pscustomobject]@{id=$script:nextSiteID;company_id=$CompanyId;name=$Name;notes=$Notes;manual_ssl=$ManualSSL;ssl_certificate=$SSLCertificate;tracking_mode=$TrackingMode;archived=$false;disable_ssl=$DisableSSL;disable_dns=$DisableDNS;disable_uptime=$DisableUptime;paused=$Paused}
     $script:sites += $site
     @{website=$site}
 }
 function Set-HuduWebsite {
     [CmdletBinding()]param($Id,$ManualSSL,$SSLCertificate,$DisableUptime,$DisableDNS,$DisableSSL,$DisableWhois,$EnableDMARC,$EnableDKIM,$EnableSPF,$Paused,$Notes)
+    if ($script:failAllWebsites -or ($script:failWebsite -and $ManualSSL)) { throw 'Website update rejected.' }
     $script:writes++
     $site=$script:sites | Where-Object id -eq $Id
     $site.manual_ssl=$ManualSSL; $site.notes=$Notes; $site.disable_ssl=$DisableSSL
@@ -103,10 +118,10 @@ function Get-HuduPasswords {
 }
 function New-HuduPassword {
     [CmdletBinding()]param($CompanyId,$Name,$Password,$Description,$InPortal)
-    if ($script:failKey) { throw "API rejected $Password" }
-    Assert-Certificate ($Password -ceq $server.private_key -and $InPortal -eq $false) 'Private key was changed or exposed to portal.'
+    if (($script:failKey -and $Name -like '* - private key*') -or ($script:failArchive -and $Name -like '* - certificate*')) { throw "API rejected $Password" }
+    Assert-Certificate ($InPortal -eq $false -and -not [string]::IsNullOrWhiteSpace($Password)) 'Original material was empty or exposed to portal.'
     $script:writes++
-    $key=[pscustomobject]@{id=($script:keys.Count+200);company_id=$CompanyId;name=$Name;description=$Description}
+    $key=[pscustomobject]@{id=($script:keys.Count+200);company_id=$CompanyId;name=$Name;description=$Description;value=$Password}
     $script:keys += $key
     @{asset_password=$key}
 }
@@ -138,8 +153,10 @@ try {
     Assert-Certificate (-not (Test-Path (Join-Path $temp 'Certificates.json'))) 'PlanOnly changed the live checkpoint.'
     . $job @run
     Assert-Certificate ($CertificateMigrationResults[0].Status -eq 'Imported' -and $CertificateMigrationResults[0].KeyStatus -eq 'Imported' -and $CertificateMigrationResults[0].KeyLinked) 'Pair import failed.'
-    Assert-Certificate ($script:sites.Count -eq 1 -and $script:keys.Count -eq 1 -and $script:relations.Count -eq 1) 'Unexpected mutation count.'
+    Assert-Certificate ($script:sites.Count -eq 1 -and $script:keys.Count -eq 1 -and $script:relations.Count -eq 1) 'Native import created redundant archive storage.'
     Assert-Certificate ($script:sites[0].disable_ssl -eq 'false' -and $script:sites[0].disable_uptime -and $script:sites[0].disable_dns -eq 'true') 'SSL-only monitoring flags were wrong.'
+    Assert-Certificate ($CertificateMigrationResults[0].ArchiveStatus -eq 'NotNeeded' -and $CertificateMigrationResults[0].CertificatePasswordID -eq 0 -and $script:sites[0].ssl_certificate -ceq $server.certificate) 'Native SSL import changed the certificate or created an unnecessary archive.'
+    Assert-Certificate (($script:keys | Where-Object name -like '* - private key').value -ceq $server.private_key) 'Original key text was changed in its archive.'
     $writes = $script:writes
     . $job @run
     Assert-Certificate ($script:writes -eq $writes) 'Resume duplicated a website, key or relation.'
@@ -149,9 +166,11 @@ try {
     # Same URL, different source certificate must preserve the first import.
     $conflict = New-CertificateFixture -ID 3
     $conflict | Export-Csv -LiteralPath $csv -NoTypeInformation
+    $passwordCountBefore=$script:keys.Count
     . $job @run
-    Assert-Certificate ($CertificateMigrationResults[0].Status -eq 'Review' -and $script:writes -eq $writes) 'A second certificate overwrote an imported certificate.'
+    Assert-Certificate ($CertificateMigrationResults[0].Status -eq 'Imported' -and $CertificateMigrationResults[0].Website -like '*3.authenticationkey.invalid' -and $script:sites.Count -eq 2) "A competing certificate was not preserved separately: $($CertificateMigrationResults[0].Website), sites=$($script:sites.Count)."
     Assert-Certificate (@(Get-Content (Join-Path $temp 'Certificates.json') -Raw | ConvertFrom-Json).Count -eq 2) 'Another scope/source checkpoint was lost.'
+    Assert-Certificate ($script:keys.Count -eq $passwordCountBefore -and $CertificateMigrationResults[0].KeyStatus -eq 'None' -and $CertificateMigrationResults[0].ArchiveStatus -eq 'NotNeeded') 'Native certificate-only import created unnecessary passwords.'
 
     $ambiguous = @($source) + @([pscustomobject]@{id=12;name='Source'})
     . $job @run -SourceOrganizations $ambiguous -PlanOnly
@@ -171,14 +190,18 @@ try {
 
     $script:sites=@(); $script:failWebsite=$true
     . $job @run -WarningAction SilentlyContinue
-    Assert-Certificate ($CertificateMigrationResults[0].Status -eq 'Failed') 'Website failure was not reported.'
+    Assert-Certificate ($CertificateMigrationResults[0].Status -eq 'Imported' -and $CertificateMigrationResults[0].SSLStatus -eq 'Disabled' -and $CertificateMigrationResults[0].ArchiveStatus -eq 'Imported' -and $CertificateMigrationResults[0].KeyStatus -eq 'Imported') 'SSL rejection did not preserve the pair with an archival website.'
     $snapshot=Get-Content (Join-Path $temp 'Certificates.json') -Raw
     Assert-Certificate ($snapshot -notmatch 'BEGIN (CERTIFICATE|PRIVATE KEY)') 'API failure leaked request material.'
     $script:failWebsite=$false; $script:partialRead=$true
     $writes=$script:writes; $failed=$false
     try { . $job @run 2>$null } catch {$failed=$true}
-    Assert-Certificate ($failed -and $script:writes -eq $writes) 'Partial destination lookup allowed writes.'
+    Assert-Certificate (-not $failed -and $script:writes -eq $writes -and $CertificateMigrationResults[0].HuduID -eq 0 -and $CertificateMigrationResults[0].ArchiveStatus -eq 'Imported') 'Partial website lookup allowed website writes or lost the archive.'
     $script:partialRead=$false
+    $script:failWebsite=$true
+    . $job @run
+    Assert-Certificate ($script:writes -eq $writes -and $CertificateMigrationResults[0].KeyLinked -and $CertificateMigrationResults[0].ArchiveLinked) 'Website lookup recovery duplicated previously successful links.'
+    $script:failWebsite=$false
 
     # Existing automatic website: keep its notes and public-site monitoring.
     $script:sites=@([pscustomobject]@{id=99;company_id=20;name='https://server.example.com';notes='Keep these notes';manual_ssl=$false;tracking_mode='website';archived=$false;disable_ssl='false';disable_dns='false';disable_uptime=$false;paused='false'})
@@ -187,19 +210,20 @@ try {
     $script:sites[0].tracking_mode='domain'; $script:sites[0].notes=''
     $writes=$script:writes
     . $job @run
-    Assert-Certificate ($CertificateMigrationResults[0].Status -eq 'Review' -and $script:writes -eq $writes) 'Domain record was changed to a certificate website.'
+    Assert-Certificate ($CertificateMigrationResults[0].Status -eq 'Imported' -and $CertificateMigrationResults[0].HuduID -ne 99 -and $script:sites[0].tracking_mode -eq 'domain') 'Domain collision was not preserved with a separate certificate website.'
     $script:sites[0].tracking_mode='website';$script:sites[0].archived=$true
     . $job @run
-    Assert-Certificate ($CertificateMigrationResults[0].Status -eq 'Review' -and $script:writes -eq $writes) 'Archived website was changed.'
+    Assert-Certificate ($CertificateMigrationResults[0].Status -eq 'Imported' -and $CertificateMigrationResults[0].HuduID -ne 99 -and $script:sites[0].archived) 'Archived website collision prevented preservation.'
 
-    # Batch collisions must be visible in previews and perform no mutations.
+    # Batch collisions use unique source-ID records, with no source exclusions.
     @($server,$conflict) | Export-Csv -LiteralPath $csv -NoTypeInformation
     . $job @run -PlanOnly
-    Assert-Certificate (@($CertificateMigrationResults | Where-Object Status -eq Review).Count -eq 2) 'Competing source certificates were not flagged in the preview.'
+    Assert-Certificate (@($CertificateMigrationResults | Where-Object Status -eq Ready).Count -eq 2 -and @($CertificateMigrationResults.Website | Sort-Object -Unique).Count -eq 2) 'Competing source certificates did not get unique preview addresses.'
     . $job @run
-    Assert-Certificate ($script:writes -eq $writes) 'Competing source certificates caused writes.'
-    $actions = @(Get-HuduCertificateManualActions $CertificateMigrationResults)
-    Assert-Certificate ($actions.Count -eq 2 -and $actions[0].ManualActionKey -like 'CertificateImport:*') 'Certificate reviews were not exposed as manual actions.'
+    Assert-Certificate (@($CertificateMigrationResults | Where-Object Status -eq Imported).Count -eq 2) 'Competing source certificates were not imported.'
+    $review=$CertificateMigrationResults[0].PSObject.Copy(); $review.ArchiveStatus='Failed'
+    $actions = @(Get-HuduCertificateManualActions @($review))
+    Assert-Certificate ($actions.Count -eq 1 -and $actions[0].ManualActionKey -like 'CertificateImport:*') 'Archival failures were not exposed as manual actions.'
     Assert-Certificate (($actions | ConvertTo-Json -Depth 10) -notmatch 'BEGIN (CERTIFICATE|PRIVATE KEY)') 'Manual actions contain PEM material.'
 
     # A fresh disabled-monitoring import must disable SSL as well as network checks.
@@ -208,6 +232,52 @@ try {
     . $job @run -DisableWebsiteMonitoring:$true
     Assert-Certificate ($script:sites[0].disable_ssl -eq 'true' -and $script:sites[0].paused -eq 'true') 'Global monitoring preference was ignored.'
 
+    # Unreadable certificate, arbitrary key encoding, and absent optional fields
+    # must still be preserved even when every website request fails.
+    $opaque=[pscustomobject]@{id=90;organization='Source';certificate='UNPARSED-CERTIFICATE-ORIGINAL';private_key='OPAQUE-PRIVATE-KEY-ORIGINAL'}
+    $opaque | Export-Csv -LiteralPath $csv -NoTypeInformation
+    $script:failAllWebsites=$true
+    . $job @run
+    Assert-Certificate ($CertificateMigrationResults[0].ArchiveStatus -eq 'Imported' -and $CertificateMigrationResults[0].KeyStatus -eq 'Imported' -and $CertificateMigrationResults[0].WebsiteStatus -eq 'Failed') 'Website failure lost original material.'
+    Assert-Certificate (($script:keys | Where-Object name -like 'ITGlue SSL 90*certificate').value -ceq $opaque.certificate) 'Unparsed certificate archive changed.'
+    Assert-Certificate (($script:keys | Where-Object name -like 'ITGlue SSL 90*private key').value -ceq $opaque.private_key) 'Opaque private key was filtered or changed.'
+    $actions=@(Get-HuduCertificateManualActions $CertificateMigrationResults)
+    Assert-Certificate ($actions.Count -eq 1) 'Failed website creation was not reported despite successful archival.'
+    $script:failAllWebsites=$false;$script:failWebsite=$true
+    . $job @run
+    Assert-Certificate ($CertificateMigrationResults[0].SSLStatus -eq 'Disabled' -and $CertificateMigrationResults[0].KeyLinked -and $CertificateMigrationResults[0].ArchiveLinked) 'Archived originals could not be linked after a website retry.'
+    $writes=$script:writes
+    . $job @run
+    Assert-Certificate ($script:writes -eq $writes) 'Archival-only retry duplicated records or links.'
+    Assert-Certificate ($script:sites[-1].notes -like '*Exported host was missing*' -and $script:sites[-1].notes -like '*SSL tracking and automatic refresh disabled*') 'Missing properties/disabled checks were not documented in notes.'
+    $existingArchiveID=$CertificateMigrationResults[0].CertificatePasswordID
+    $passwordCountBefore=$script:keys.Count
+    $script:failWebsite=$false
+    . $job @run
+    Assert-Certificate ($CertificateMigrationResults[0].SSLStatus -eq 'Imported' -and $CertificateMigrationResults[0].ArchiveStatus -eq 'NotNeeded' -and $script:keys.Count -eq $passwordCountBefore -and @($script:keys | Where-Object id -eq $existingArchiveID).Count -eq 1) 'Native recovery duplicated or deleted the previously saved fallback archive.'
+
+    # A failed public archive save cannot prevent private-key or SSL import.
+    $independent=New-CertificateFixture -ID 91 -WithKey
+    $independent | Export-Csv -LiteralPath $csv -NoTypeInformation
+    $script:failArchive=$true; $script:failWebsite=$true
+    . $job @run
+    Assert-Certificate ($CertificateMigrationResults[0].ArchiveStatus -eq 'Failed' -and $CertificateMigrationResults[0].KeyStatus -eq 'Imported' -and $CertificateMigrationResults[0].WebsiteStatus -eq 'Imported') 'Fallback archive failure prevented independent key/website migration.'
+    $script:failArchive=$false
+    . $job @run
+    Assert-Certificate ($CertificateMigrationResults[0].ArchiveStatus -eq 'Imported' -and $CertificateMigrationResults[0].ArchiveLinked) 'Failed archive did not recover on retry.'
+    $script:failWebsite=$false
+
+    # A key-only row needs no certificate/host/name columns to be retained.
+    [pscustomobject]@{id=92;organization='Source';private_key='KEY-ONLY-ORIGINAL'} | Export-Csv -LiteralPath $csv -NoTypeInformation
+    . $job @run
+    Assert-Certificate ($CertificateMigrationResults[0].KeyStatus -eq 'Imported' -and $CertificateMigrationResults[0].SSLStatus -eq 'Disabled' -and $CertificateMigrationResults[0].HuduID -gt 0) 'Key-only export row was excluded.'
+
+    # Chains/CSRs are retained in the archive, without affecting native SSL input.
+    $bundle=$server.PSObject.Copy();$bundle.intermediate_chain='ORIGINAL-CHAIN';$bundle.certificate_signing_request='ORIGINAL-CSR'
+    $material=Get-ITGlueCertificateMaterial $bundle
+    Assert-Certificate ($material.Archive.Contains('ORIGINAL-CHAIN') -and $material.Archive.Contains('ORIGINAL-CSR') -and $material.Certificate -ceq $server.certificate) 'Chain/CSR archival changed the native certificate.'
+
+    $server | Export-Csv -LiteralPath $csv -NoTypeInformation
     # A module that silently omits 2.51 fields is not allowed to import.
     function New-HuduWebsite { [CmdletBinding()]param($Name) }
     $reads=$script:reads; $writes=$script:writes; $failed=$false

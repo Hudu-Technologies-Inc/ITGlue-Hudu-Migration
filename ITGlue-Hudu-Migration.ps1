@@ -2662,9 +2662,9 @@ $migratedItems = [ordered]@{
     'Companies Migrated'                         = Get-SafeCount $($MatchedCompanies | where-object {[int]($_.HuduID) -gt 0})
     'Locations Migrated'                         = Get-SafeCount $($MatchedLocations | where-object {[int]($_.HuduID) -gt 0})
     'Websites Migrated'                          = Get-SafeCount $($MatchedWebsites | where-object {[int]($_.HuduID) -gt 0})
-    'SSL Certificates Imported'                  = Get-SafeCount @($CertificateMigrationResults | Where-Object Status -eq Imported)
-    'Certificate Private Keys Imported'          = Get-SafeCount @($CertificateMigrationResults | Where-Object KeyStatus -eq Imported)
-    'Certificates Requiring Review'              = Get-SafeCount @($CertificateMigrationResults | Where-Object { $_.Status -in @('Review','Failed') -or $_.KeyStatus -eq 'Failed' -or ($_.KeyStatus -eq 'Imported' -and -not (Get-HuduCompanyProperty $_ 'KeyLinked')) -or (Get-HuduCompanyProperty $_ 'HasCSR') })
+    'Certificates Migrated'                      = Get-SafeCount @($CertificateMigrationResults | Where-Object { (Get-HuduCompanyProperty $_ 'SSLStatus') -eq 'Imported' -or (Get-HuduCompanyProperty $_ 'ArchiveStatus') -eq 'Imported' })
+    'SSL Certificates Imported'                  = Get-SafeCount @($CertificateMigrationResults | Where-Object SSLStatus -eq Imported)
+    'Certificate Private Keys Migrated'          = Get-SafeCount @($CertificateMigrationResults | Where-Object KeyStatus -eq Imported)
     'Company Website Fields Filled'              = Get-SafeCount @($CompanyWebsiteSyncResults | Where-Object Status -eq UpdatedCompany)
     'Websites Created From Company Fields'       = Get-SafeCount @($CompanyWebsiteSyncResults | Where-Object Status -eq CreatedWebsite)
     'Configurations Migrated'                    = Get-SafeCount $($MatchedConfigurations | where-object {[int]($_.HuduID) -gt 0})
@@ -2687,6 +2687,9 @@ $migratedItems = [ordered]@{
     'Hudu Global Process Templates Migrated'     = $GlobalProcessTemplatesMigrated
     'Hudu Company Process Templates Migrated'    = $CompanyProcessTemplatesMigrated
     'Hudu Process Runs Migrated'                 = $ProcessRunsMigrated
+    'Certificates Requiring Review'              = if (Get-Command Get-HuduCertificateManualActions -ErrorAction Ignore) {
+        Get-SafeCount @(Get-HuduCertificateManualActions -Results $CertificateMigrationResults)
+    } else { Get-SafeCount @($CertificateMigrationResults | Where-Object Status -in @('Review', 'Failed')) }    
     'Manual Actions Count'                       = $($ManualActions.GetEnumerator() | Measure-Object).count
     'Manual Action Categories'                   = $($ManualActions.GetEnumerator().type | Select-Object -Unique | Measure-Object).count
 "Locations Had $($(@($LocationLabelResults.HuduLabel.label_type_id) | Select-Object -Unique).Count) Label Types applied" = @($LocationLabelResults).Count
@@ -2699,6 +2702,7 @@ $archivedItems = [ordered]@{
     'Passwords Archived'       = $ptaresults.count ?? 0
     'Configurations Archived'  = $ctaresults.count ?? 0
     'Assets Archived'          = $ataresults.count ?? 0
+    'Certificate Originals Archived'             = Get-SafeCount @($CertificateMigrationResults | Where-Object ArchiveStatus -eq Imported)
     'Documents Archived'       = $documentArchiveResults.count ?? 0
     'Standalone Image Articles Archived' = $standaloneImageArticleArchiveResults.count ?? 0
 }
