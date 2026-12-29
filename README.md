@@ -290,6 +290,40 @@ Decisions, source ITGlue organization/domain IDs for filled homepages, and creat
 
 Offline reconciliation checks: `pwsh -NoProfile -File tests/CompanyWebsites.Tests.ps1`.
 
+## SSL certificates and private keys (Hudu 2.51.0+)
+
+The `Public/Jobs/Sync-Certificates.ps1` job runs after company website reconciliation, including on resumed migrations. It follows `ImportDomains`: no separate option is required. Earlier Hudu versions skip this phase. The loaded HuduAPI must also support `TrackingMode`, `ManualSSL`, `SSLCertificate`, and `DisableUptime`.
+
+The job reads `ssl-certificates.csv` from `ITGlueExportPath`. It matches the CSV's organization names against the complete `organizations.csv`, then uses only the selected migration company mappings. Unknown or duplicate organization names require review; known organizations outside scope are ignored. Renamed and merged destination companies use their mapped Hudu IDs.
+
+Server certificates are imported as `TrackingMode = website` with `ManualSSL = true`. Domain records track registration rather than SSL. Manual SSL supports internal certificates without connecting to their hosts; turning SSL off would remove their expiration tracking. New certificate records therefore keep SSL enabled, with uptime, DNS, WHOIS and email checks disabled. Existing public website monitoring and notes are preserved when attaching a certificate. Internal/IP and wildcard records have network checks disabled. `DisableWebsiteMonitoring = true` pauses/disables SSL too, following the existing migration setting. Wrap-up does not re-enable monitoring on certificate records. See [Hudu's manual certificate documentation](https://support.hudu.com/hc/en-us/articles/45868246075159-Tracking-Domains-and-Websites-beta-access-required).
+
+The parser checks PEM/X.509 metadata, CA constraints, server-authentication EKU, hostname coverage, and dates. It prefers the exported host, otherwise a covered common name or a single SAN. Wildcards use the covered placeholder `wildcard.<suffix>` with network checks disabled. Expired and not-yet-valid certificates are retained and flagged. CA certificates, certificates restricted to client authentication/code signing/S/MIME, invalid PEM, host mismatches, ambiguous SANs, and competing certificates for one company/URL require review. A public-looking hostname does not establish public reachability, so the job makes no DNS or service probes. It does not select a domain/website based on reachability.
+
+Private keys are saved verbatim in company passwords, named `ITGlue SSL <source ID> - <name> - private key`, with portal access disabled, and related to the website. This is part of `ImportDomains`, even if the separate password migration is disabled. Keys are never sent in `SSLCertificate` or placed in website notes. Encrypted PEM keys are preserved without decrypting; key/certificate correspondence is not validated. Pairs requiring certificate review are left in the source export. CSR fields require manual handling. Hudu reads the first certificate from a PEM chain; intermediate chains are not imported separately. Source notes are not copied by this job.
+
+`Certificates.json` contains per-record decisions, fingerprints, destination website/password IDs, and retry checkpoints, without certificates, private keys, CSRs, source notes, or raw API errors. Review/failure records also appear in the migration's Manual Actions report. Reruns verify destination websites and reuse marked private-key passwords; they retry failed key creation and linking. Existing manual certificates and unrelated passwords are preserved. To choose between colliding certificates, use a copy of the export with only the intended row for that URL. A changed certificate already imported for the same URL requires manual review rather than automatic replacement.
+
+For a quick test in an **initialized scoped migration session**, run the job directly. The preview makes no Hudu API requests and saves `CertificatePlan.json` without changing live checkpoints:
+
+```powershell
+$certificateJob = @{
+    CsvPath = 'X:\acs-test\ssl-certificates.csv'
+    MigrationLogsPath = $MigrationLogs
+    CompanyMappings = @($CompaniesToMigrate)
+    SourceOrganizations = @(Import-Csv 'X:\acs-test\organizations.csv')
+    HuduVersion = $CurrentVersion
+    ImportDomains = $ImportDomains
+    DisableWebsiteMonitoring = $DisableWebsiteMonitoring
+}
+. .\Public\Jobs\Sync-Certificates.ps1 @certificateJob -PlanOnly
+$CertificateMigrationResults | Format-Table ITGID, Name, Status, Website, Reason -Wrap
+# To import just this job with the same scope:
+. .\Public\Jobs\Sync-Certificates.ps1 @certificateJob
+```
+
+The existing `Process-Certificates.ps1` remains the legacy PDF-to-article utility. Offline checks for the new job: `pwsh -NoProfile -File tests/Certificates.Tests.ps1`.
+
 ## Migration wrap-up reports
 
 Wrap-up saves local HTML and companion CSV files in the migration logs and creates or updates these global Hudu articles:

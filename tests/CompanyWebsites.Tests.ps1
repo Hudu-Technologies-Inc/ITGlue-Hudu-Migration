@@ -69,7 +69,7 @@ Assert-CompanyWebsite ($missingOwnership.Count -eq 0) 'Hudu ownership or a mappi
 
 $mainSource = Get-Content -LiteralPath "$repoRoot/ITGlue-Hudu-Migration.ps1" -Raw
 $start = $mainSource.IndexOf("`$null = Start-MigrationJob -Name 'Company Websites'")
-$end = $mainSource.IndexOf('############################### Configurations ###############################', $start)
+$end = $mainSource.IndexOf('############################### Certificates ###############################', $start)
 Assert-CompanyWebsite ($start -gt $mainSource.IndexOf('############################### Websites ###############################') -and $end -gt $start) 'The reconciliation phase is not after website import and outside its resume branch.'
 $phase = [scriptblock]::Create("[CmdletBinding()]param()`n" + $mainSource.Substring($start, $end - $start).Replace('$PSScriptRoot', '$repoRoot'))
 

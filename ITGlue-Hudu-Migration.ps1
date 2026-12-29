@@ -684,6 +684,31 @@ try {
     $null = Complete-MigrationJob -Name 'Company Websites' -CompletedAt (Get-Date)
 }
 
+############################### Certificates ###############################
+
+$CertificateMigrationResults = @()
+$certificateImportEnabled = $ImportDomains -eq $true -and $CurrentVersion -ge [version]'2.51.0'
+$null = Start-MigrationJob -Name 'Certificates and Private Keys' -Enabled:$certificateImportEnabled
+try {
+    if ($certificateImportEnabled) {
+        . "$PSScriptRoot\Public\Jobs\Sync-Certificates.ps1" `
+            -CsvPath (Join-Path $ITGlueExportPath 'ssl-certificates.csv') -MigrationLogsPath $MigrationLogs `
+            -CompanyMappings @($CompaniesToMigrate) -SourceOrganizations @(Import-Csv -LiteralPath (Join-Path $ITGlueExportPath 'organizations.csv') -ErrorAction Stop) `
+            -HuduVersion $CurrentVersion -ImportDomains:($ImportDomains -eq $true) -DisableWebsiteMonitoring:($DisableWebsiteMonitoring -eq $true)
+    } else { Write-Host 'Certificate import skipped: requires ImportDomains and Hudu 2.51.0 or later.' }
+} catch {
+    Write-Warning 'Certificate import did not finish. Check the export, HuduAPI manual SSL support, and Certificates.json; migration will continue. The certificate job can be rerun independently.'
+    foreach ($certificateResult in @($CertificateMigrationResults | Where-Object Status -eq Ready)) {
+        $certificateResult.Status = 'Failed'
+        $certificateResult.Reason = 'Certificate phase did not finish; check export access and HuduAPI manual SSL support, then rerun the certificate job.'
+    }
+    if ($CertificateMigrationResults.Count -eq 0) {
+        $CertificateMigrationResults = @([pscustomobject]@{ITGID='job';Name='Certificate import';Organization='';Status='Failed';KeyStatus='None';HuduID=0;KeyID=0;Reason='Certificate phase did not start; check export access and HuduAPI manual SSL support, then rerun the certificate job.'})
+    }
+} finally {
+    $null = Complete-MigrationJob -Name 'Certificates and Private Keys' -CompletedAt (Get-Date)
+}
+
 ############################### Configurations ###############################
 	
 $ConfigMigrationName = $ConfigMigrationName ?? "Configurations"
@@ -2498,11 +2523,24 @@ Start-PreloadedRelationDataJob -RelationType Passwords -ItgObjects @($MatchedPas
 
 ############################### Wrap-Up ###############################
 
+if ($certificateImportEnabled -and (Get-Command Get-HuduCertificateManualActions -ErrorAction Ignore)) {
+    # Asset resume reloads ManualActions.json after the certificate phase, so
+    # reconcile these actions here before the final reports are generated.
+    $certificateActionKeys = @($CertificateMigrationResults | ForEach-Object { "CertificateImport:$($_.ITGID)" })
+    $ManualActions = [Collections.ArrayList]@($ManualActions | Where-Object {
+        (Get-HuduCompanyProperty $_ 'ManualActionKey') -notin $certificateActionKeys
+    })
+    foreach ($certificateAction in @(Get-HuduCertificateManualActions -Results $CertificateMigrationResults)) {
+        $null = $ManualActions.Add($certificateAction)
+    }
+}
+
 # Keep phase ordering and job tracking here; job helpers perform the phase work.
 write-host "wrapup 1/10... setting asset layouts as active, enabling advanced website monitoring features" -ForegroundColor DarkCyan
 $null = Start-MigrationJob -Name "Wrap-Up - Layouts"
 foreach ($layout in Get-HuduAssetLayouts) {write-host "setting $($(Set-HuduAssetLayout -id $layout.id -Active $true).asset_layout.name) as active" }
-if ($true -eq $DisableWebsiteMonitoring) {write-host "leaving websites unmonitored per user-config"} else {$MatchedWebsites.HuduObject | Where-Object {$_.id -and $_.id -gt 0} | Foreach-Object {write-host "Enabling advanced monitoring features for $($(Set-HuduWebsite -id $_.id -EnableDMARC 'true' -EnableDKIM 'true' -EnableSPF 'true' -DisableDNS 'false' -DisableSSL 'false' -DisableWhois 'false' -Paused 'false').name)" -ForegroundColor DarkCyan}}
+$certificateWebsiteIDs = @($CertificateMigrationResults | Where-Object HuduID -gt 0 | ForEach-Object { [int]$_.HuduID })
+if ($true -eq $DisableWebsiteMonitoring) {write-host "leaving websites unmonitored per user-config"} else {$MatchedWebsites.HuduObject | Where-Object {$_.id -and $_.id -gt 0 -and [int]$_.id -notin $certificateWebsiteIDs} | Foreach-Object {write-host "Enabling advanced monitoring features for $($(Set-HuduWebsite -id $_.id -EnableDMARC 'true' -EnableDKIM 'true' -EnableSPF 'true' -DisableDNS 'false' -DisableSSL 'false' -DisableWhois 'false' -Paused 'false').name)" -ForegroundColor DarkCyan}}
 
 $null = Start-MigrationJob -Name "Wrap-Up - Asset Content Retry" -Enabled:($ImportFlexibleAssets -eq $true)
 try {
@@ -2624,6 +2662,9 @@ $migratedItems = [ordered]@{
     'Companies Migrated'                         = Get-SafeCount $($MatchedCompanies | where-object {[int]($_.HuduID) -gt 0})
     'Locations Migrated'                         = Get-SafeCount $($MatchedLocations | where-object {[int]($_.HuduID) -gt 0})
     'Websites Migrated'                          = Get-SafeCount $($MatchedWebsites | where-object {[int]($_.HuduID) -gt 0})
+    'SSL Certificates Imported'                  = Get-SafeCount @($CertificateMigrationResults | Where-Object Status -eq Imported)
+    'Certificate Private Keys Imported'          = Get-SafeCount @($CertificateMigrationResults | Where-Object KeyStatus -eq Imported)
+    'Certificates Requiring Review'              = Get-SafeCount @($CertificateMigrationResults | Where-Object { $_.Status -in @('Review','Failed') -or $_.KeyStatus -eq 'Failed' -or ($_.KeyStatus -eq 'Imported' -and -not (Get-HuduCompanyProperty $_ 'KeyLinked')) -or (Get-HuduCompanyProperty $_ 'HasCSR') })
     'Company Website Fields Filled'              = Get-SafeCount @($CompanyWebsiteSyncResults | Where-Object Status -eq UpdatedCompany)
     'Websites Created From Company Fields'       = Get-SafeCount @($CompanyWebsiteSyncResults | Where-Object Status -eq CreatedWebsite)
     'Configurations Migrated'                    = Get-SafeCount $($MatchedConfigurations | where-object {[int]($_.HuduID) -gt 0})
