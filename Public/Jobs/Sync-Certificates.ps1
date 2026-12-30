@@ -171,6 +171,34 @@ function Save-HuduCertificateResults {
     Move-Item -LiteralPath $temporaryPath -Destination $Path -Force -ErrorAction Stop
 }
 
+function ConvertFrom-HuduCertificatePasswordResponse {
+    param([AllowNull()]$Response)
+    foreach ($item in @($Response)) {
+        if ($null -eq $item) { continue }
+        $isWrapper=$false
+        foreach ($name in @('asset_passwords','asset_password')) {
+            $hasProperty=if ($item -is [Collections.IDictionary]) { $item.Contains($name) } else { $null -ne $item.PSObject.Properties[$name] }
+            if ($hasProperty) {
+                ConvertFrom-HuduCertificatePasswordResponse -Response (Get-HuduCompanyProperty $item $name)
+                $isWrapper=$true
+                break
+            }
+        }
+        if (-not $isWrapper) { $item }
+    }
+}
+
+function Get-HuduCertificatePasswordRecord {
+    param([int]$ID, [int]$CompanyID)
+    $errors=@()
+    $response=Get-HuduPasswords -Id $ID -ErrorAction Stop -ErrorVariable errors
+    $passwords=@(ConvertFrom-HuduCertificatePasswordResponse -Response $response)
+    if ($errors.Count -or $passwords.Count -ne 1 -or
+        [string](Get-HuduCompanyProperty $passwords[0] 'id') -ne [string]$ID -or
+        [string](Get-HuduCompanyProperty $passwords[0] 'company_id') -ne [string]$CompanyID) { throw 'Password detail lookup returned no unique scoped record.' }
+    return $passwords[0]
+}
+
 function Save-HuduCertificatePassword {
     [CmdletBinding()]
     param([int]$CompanyID, [string]$Name, [string]$Value, [string]$Marker, [string]$Identity, [int]$AssetID=0)
@@ -179,43 +207,58 @@ function Save-HuduCertificatePassword {
     $valueHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($Value)))
     $candidateNames=@($Name, "$Name [$($Identity.Substring(0,12))]", "$Name [$($Identity.Substring(0,12))-$($valueHash.Substring(0,12))]")
     if ($AssetID) { $candidateNames += "$Name [$($valueHash.Substring(0,12))-asset-$AssetID]" }
+    $lookup={
+        param([string]$Candidate)
+        $errors=@()
+        $response=Get-HuduPasswords -CompanyId $CompanyID -Name $Candidate -ErrorAction Stop -ErrorVariable errors
+        if ($errors.Count) { throw 'Password name lookup failed.' }
+        $records=@(ConvertFrom-HuduCertificatePasswordResponse -Response $response)
+        if (@($records | Where-Object { [string](Get-HuduCompanyProperty $_ 'id') -notmatch '^[1-9]\d*$' -or
+            $null -eq (Get-HuduCompanyProperty $_ 'company_id') }).Count) { throw 'Password name lookup returned an unrecognized response.' }
+        $records | Where-Object {
+            (Get-HuduCompanyProperty $_ 'name') -ceq $Candidate -and [string](Get-HuduCompanyProperty $_ 'company_id') -eq [string]$CompanyID
+        }
+    }
+    $reuse={
+        param([object[]]$Passwords)
+        $owned=@($Passwords | Where-Object { ([string](Get-HuduCompanyProperty $_ 'description')).Contains($Marker) })
+        if ($owned.Count -ne 1) { return }
+        $password=$owned[0]
+        $savedValue=(Get-HuduCompanyProperty $password 'password') ?? (Get-HuduCompanyProperty $password 'value')
+        if ($null -eq $savedValue -or $AssetID) {
+            $password=Get-HuduCertificatePasswordRecord -ID $password.id -CompanyID $CompanyID
+            $savedValue=(Get-HuduCompanyProperty $password 'password') ?? (Get-HuduCompanyProperty $password 'value')
+        }
+        if ($null -eq $savedValue) { throw 'Password value could not be verified.' }
+        if ([string]$savedValue -cne $Value) { return }
+        $parentID=Get-HuduCompanyProperty $password 'passwordable_id'
+        $parentType=Get-HuduCompanyProperty $password 'passwordable_type'
+        # An owned password attached to another asset stays there.
+        if ($AssetID -and ($parentID -or $parentType) -and ($parentType -ine 'Asset' -or [string]$parentID -ne [string]$AssetID)) { return }
+        return $password
+    }
     foreach ($candidateName in $candidateNames) {
-        $readErrors = @()
-        $passwords = @(Get-HuduPasswords -CompanyId $CompanyID -Name $candidateName -ErrorAction Stop -ErrorVariable readErrors | ForEach-Object {
-            (Get-HuduCompanyProperty $_ 'asset_passwords') ?? (Get-HuduCompanyProperty $_ 'asset_password') ?? $_
-        } | Where-Object {
-            (Get-HuduCompanyProperty $_ 'name') -ceq $candidateName -and [string](Get-HuduCompanyProperty $_ 'company_id') -eq [string]$CompanyID
-        })
-        if ($readErrors.Count) { throw 'Password lookup failed.' }
+        $passwords=@(& $lookup $candidateName)
         if ($passwords.Count) {
-            $owned = @($passwords | Where-Object { ([string](Get-HuduCompanyProperty $_ 'description')).Contains($Marker) })
-            if ($owned.Count -eq 1) {
-                $password = $owned[0]
-                $savedValue = (Get-HuduCompanyProperty $password 'password') ?? (Get-HuduCompanyProperty $password 'value')
-                if ($null -eq $savedValue -or $AssetID) {
-                    $password = Get-HuduPasswords -Id $password.id -ErrorAction Stop -ErrorVariable readErrors
-                    $password = (Get-HuduCompanyProperty $password 'asset_password') ?? $password
-                    if ($readErrors.Count -or [string](Get-HuduCompanyProperty $password 'id') -ne [string]$owned[0].id -or
-                        [string](Get-HuduCompanyProperty $password 'company_id') -ne [string]$CompanyID) { throw 'Password value lookup failed.' }
-                    $savedValue = (Get-HuduCompanyProperty $password 'password') ?? (Get-HuduCompanyProperty $password 'value')
-                }
-                if ($null -eq $savedValue) { throw 'Password value could not be verified.' }
-                if ([string]$savedValue -ceq $Value) {
-                    $parentID=Get-HuduCompanyProperty $password 'passwordable_id'
-                    $parentType=Get-HuduCompanyProperty $password 'passwordable_type'
-                    # An owned password attached to another asset stays there.
-                    if ($AssetID -and ($parentID -or $parentType) -and ($parentType -ine 'Asset' -or [string]$parentID -ne [string]$AssetID)) { continue }
-                    return $password
-                }
-            }
+            $password=& $reuse $passwords
+            if ($password) { return $password }
             continue
         }
-        $writeErrors = @()
-        $parentFields=if ($AssetID) { @{PasswordableType='Asset';PasswordableId=$AssetID} } else { @{} }
-        $password = New-HuduPassword -CompanyId $CompanyID -Name $candidateName -Password $Value -Description $Marker -InPortal $false @parentFields -ErrorAction Stop -ErrorVariable writeErrors
-        $password = (Get-HuduCompanyProperty $password 'asset_password') ?? $password
-        if ($writeErrors.Count -or -not (Get-HuduCompanyProperty $password 'id')) { throw 'No password returned.' }
-        return $password
+        try {
+            $errors=@()
+            $parentFields=if ($AssetID) { @{PasswordableType='Asset';PasswordableId=$AssetID} } else { @{} }
+            $response=New-HuduPassword -CompanyId $CompanyID -Name $candidateName -Password $Value -Description $Marker -InPortal $false @parentFields -ErrorAction Stop -ErrorVariable errors
+            $created=@(ConvertFrom-HuduCertificatePasswordResponse -Response $response)
+            if ($errors.Count -or $created.Count -ne 1 -or [string](Get-HuduCompanyProperty $created[0] 'id') -notmatch '^[1-9]\d*$' -or
+                [string](Get-HuduCompanyProperty $created[0] 'company_id') -ne [string]$CompanyID) { throw 'No unique scoped password returned.' }
+            return $created[0]
+        } catch {
+            # The create may have committed before its response failed or was
+            # empty. Re-read the same name; never issue a blind second POST.
+            $password=& $reuse @(& $lookup $candidateName)
+            if ($password) { return $password }
+            throw 'Password create could not be verified by response or lookup.'
+        }
     }
     throw 'Destination password names conflict.'
 }
@@ -448,32 +491,30 @@ function Confirm-HuduCertificateRelation {
 
 function Confirm-HuduCertificatePasswordAsset {
     param($Password, [int]$CompanyID, [int]$AssetID)
+    $records=@(ConvertFrom-HuduCertificatePasswordResponse -Response $Password)
+    if ($records.Count -ne 1) { throw 'No unique password to attach.' }
+    $Password=$records[0]
     $passwordID=[int]$Password.id
-    $read={
-        $errors=@()
-        $current=Get-HuduPasswords -Id $passwordID -ErrorAction Stop -ErrorVariable errors
-        $current=(Get-HuduCompanyProperty $current 'asset_password') ?? $current
-        if ($errors.Count -or [string](Get-HuduCompanyProperty $current 'id') -ne [string]$passwordID -or
-            [string](Get-HuduCompanyProperty $current 'company_id') -ne [string]$CompanyID) { throw 'Could not verify the saved password.' }
-        return $current
-    }
     $attached={ param($Current)
         [string](Get-HuduCompanyProperty $Current 'company_id') -eq [string]$CompanyID -and
         (Get-HuduCompanyProperty $Current 'passwordable_type') -ieq 'Asset' -and
         [string](Get-HuduCompanyProperty $Current 'passwordable_id') -eq [string]$AssetID
     }
     if (& $attached $Password) { return $true }
-    $current=& $read
+    $current=Get-HuduCertificatePasswordRecord -ID $passwordID -CompanyID $CompanyID
     if (& $attached $current) { return $true }
     if ((Get-HuduCompanyProperty $current 'passwordable_id') -or (Get-HuduCompanyProperty $current 'passwordable_type')) { throw 'Password is already attached to another record.' }
     try {
         $errors=@()
-        $updated=Set-HuduPassword -Id $passwordID -PasswordableType Asset -PasswordableId $AssetID -ErrorAction Stop -ErrorVariable errors
-        $updated=(Get-HuduCompanyProperty $updated 'asset_password') ?? $updated
-        if (-not $errors.Count -and [string](Get-HuduCompanyProperty $updated 'id') -eq [string]$passwordID -and (& $attached $updated)) { return $true }
+        # Some HuduAPI versions double-wrap Get-HuduPasswords in
+        # Set-HuduPassword. Send only the parent fields with exactly one wrapper.
+        $body=@{asset_password=@{passwordable_type='Asset';passwordable_id=$AssetID}} | ConvertTo-Json -Depth 4
+        $response=Invoke-HuduRequest -Method PUT -Resource "/api/v1/asset_passwords/$passwordID" -Body $body -ErrorAction Stop -ErrorVariable errors
+        $updated=@(ConvertFrom-HuduCertificatePasswordResponse -Response $response)
+        if (-not $errors.Count -and $updated.Count -eq 1 -and [string](Get-HuduCompanyProperty $updated[0] 'id') -eq [string]$passwordID -and (& $attached $updated[0])) { return $true }
     } catch { }
     # Attachment updates can succeed with no body or a lost response.
-    return (& $attached (& $read))
+    return (& $attached (Get-HuduCertificatePasswordRecord -ID $passwordID -CompanyID $CompanyID))
 }
 
 function Get-HuduCertificateWebsites {
@@ -527,7 +568,7 @@ function Save-HuduCertificateAssetFallback {
             $Plan.($part.Status)='Imported'
         } catch {
             $Plan.($part.Status)='Failed'
-            $Plan.Reason += " The $($part.Suffix) password could not be saved; retry the job."
+            $Plan.Reason += " The $($part.Suffix) password could not be saved or verified; retry the job."
         }
         Save-HuduCertificateResults -Results $State -Path $Checkpoint
         if ($Plan.($part.Status) -ne 'Imported' -or -not $Plan.AssetID) { continue }

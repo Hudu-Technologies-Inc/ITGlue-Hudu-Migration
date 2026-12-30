@@ -92,6 +92,19 @@ $script:failWebsite = $false; $script:failKey = $false; $script:failRelation = $
 $script:requestOptions=[pscustomobject]@{SkipPostRetry=$false;SkipRetry=$false;ErrorMode='Throw'}
 $script:requestOptionCalls=0;$script:websiteCommitThenError='';$script:websiteAttempts=0;$script:websiteFailRefresh=$false;$script:passwordListOmitsValue=$false;$script:relationCommitThenError=$false
 $script:omitAttachmentOnCreate=$false;$script:attachmentWriteFailure=$false;$script:attachmentResponse='Normal'
+$script:passwordResponseShape='Wrapped';$script:passwordCreateResponse='Normal';$script:passwordDetailMode='Normal'
+foreach ($emptyResponse in @(@{asset_passwords=@()},[pscustomobject]@{asset_passwords=@()},@{asset_password=$null},[pscustomobject]@{asset_password=@()})) {
+    Assert-Certificate (@(ConvertFrom-HuduCertificatePasswordResponse -Response $emptyResponse).Count -eq 0) 'An empty password wrapper was treated as a password record.'
+}
+function Format-PasswordResponseFixture {
+    param($Records, [switch]$Collection)
+    if ($script:passwordResponseShape -eq 'Raw') { return $Records }
+    $name=if ($Collection) {'asset_passwords'} else {'asset_password'}
+    if ($script:passwordResponseShape -eq 'Nested') {
+        return [pscustomobject]@{ $name=@($Records | ForEach-Object { @{asset_password=@($_)} }) }
+    }
+    return [pscustomobject]@{ $name=$Records }
+}
 function Set-HuduRequestOption {
     [CmdletBinding()]param([bool]$SkipPostRetry)
     $script:requestOptionCalls++
@@ -136,11 +149,18 @@ function Get-HuduPasswords {
     $script:reads++
     if ($Id) {
         $key=$script:keys | Where-Object id -eq $Id
-        return @{asset_password=@{id=$key.id;company_id=$key.company_id;name=$key.name;description=$key.description;password=$key.value;passwordable_type=$key.passwordable_type;passwordable_id=$key.passwordable_id}}
+        $record=[pscustomobject]@{id=$key.id;company_id=$key.company_id;name=$key.name;description=$key.description;password=$key.value;passwordable_type=$key.passwordable_type;passwordable_id=$key.passwordable_id}
+        switch ($script:passwordDetailMode) {
+            Empty { return }
+            WrongCompany { $record.company_id=999 }
+            Multiple { return @{asset_password=@($record,$record)} }
+            MissingValue { $record.PSObject.Properties.Remove('password') }
+        }
+        return Format-PasswordResponseFixture -Records $record
     }
     $found=@($script:keys | Where-Object { $_.company_id -eq $CompanyId -and $_.name -eq $Name })
     if ($script:passwordListOmitsValue) { $found=@($found | Select-Object id,company_id,name,description) }
-    @{asset_passwords=$found}
+    Format-PasswordResponseFixture -Records $found -Collection
 }
 function New-HuduPassword {
     [CmdletBinding()]param($CompanyId,$Name,$Password,$Description,$InPortal,$PasswordableType,$PasswordableId)
@@ -152,17 +172,28 @@ function New-HuduPassword {
     if ($script:omitAttachmentOnCreate) { $PasswordableType='';$PasswordableId=0 }
     $key=[pscustomobject]@{id=($script:keys.Count+200);company_id=$CompanyId;name=$Name;description=$Description;value=$Password;passwordable_type=$PasswordableType;passwordable_id=$PasswordableId}
     $script:keys += $key
-    @{asset_password=$key}
+    if ($script:passwordCreateResponse -eq 'ErrorAfterCommit') { throw 'Simulated lost password create response.' }
+    if ($script:passwordCreateResponse -ne 'Empty') { Format-PasswordResponseFixture -Records $key }
 }
 function Set-HuduPassword {
     [CmdletBinding()]param($Id,$PasswordableType,$PasswordableId)
+    throw 'Certificate attachment must avoid the module setter that double-wraps JSON.'
+}
+function Invoke-HuduRequest {
+    [CmdletBinding()]param($Method,$Resource,$Body)
+    $payload=$Body | ConvertFrom-Json -AsHashtable
+    Assert-Certificate ($Method -eq 'PUT' -and $Resource -match '^/api/v1/asset_passwords/(\d+)$') 'Attachment used an unexpected endpoint.'
+    $Id=[int]$Matches[1]
+    Assert-Certificate ($payload.Count -eq 1 -and $payload.ContainsKey('asset_password') -and $payload.asset_password.Count -eq 2 -and
+        $payload.asset_password.ContainsKey('passwordable_id') -and $payload.asset_password.ContainsKey('passwordable_type')) 'Password attachment payload is double-wrapped or contains unrelated values.'
+    $PasswordableType=$payload.asset_password.passwordable_type;$PasswordableId=$payload.asset_password.passwordable_id
     if ($script:attachmentWriteFailure) { throw 'Password attachment update failed.' }
     $key=$script:keys | Where-Object id -eq $Id
     Assert-Certificate ($PasswordableType -ceq 'Asset' -and $PasswordableId -gt 0 -and -not $key.passwordable_id) 'An existing password parent would be replaced.'
     $script:writes++
     $key.passwordable_type=$PasswordableType;$key.passwordable_id=$PasswordableId
     if ($script:attachmentResponse -eq 'ErrorAfterCommit') { throw 'Simulated lost password attachment response.' }
-    if ($script:attachmentResponse -ne 'Empty') { @{asset_password=$key} }
+    if ($script:attachmentResponse -ne 'Empty') { Format-PasswordResponseFixture -Records $key }
 }
 function New-HuduRelation {
     [CmdletBinding()]param($FromableType,$FromableID,$ToableType,$ToableID,$Description)
@@ -815,6 +846,47 @@ try {
     $script:attachmentResponse='Normal';$writes=$script:writes;$assetWrites=$script:assetWrites
     . $job @assetRun
     Assert-Certificate ($script:writes -eq $writes -and $script:assetWrites -eq $assetWrites) 'Legacy-preview cleanup or attachment was repeated on resume.'
+
+    # Exercise actual module response shapes on lookup, create, and attachment
+    # updates: raw records, singular/plural wrappers, and wrapped one-item arrays.
+    $wrapperRow=$allOversized.PSObject.Copy();$wrapperID=130
+    foreach ($shape in @('Wrapped','Raw','Nested')) {
+        $script:passwordResponseShape=$shape;$wrapperRow.id=[string]$wrapperID;$wrapperID++
+        $wrapperRow | Export-Csv -LiteralPath $csv -NoTypeInformation
+        $passwordCount=$script:keys.Count
+        . $job @assetRun
+        $result=$CertificateMigrationResults[0];$savedIDs=@($result.CertificatePasswordID,$result.KeyID)
+        Assert-Certificate ($result.ArchiveStatus -eq 'Imported' -and $result.KeyStatus -eq 'Imported' -and $result.ArchiveLinked -and $result.KeyLinked -and
+            $script:keys.Count -eq $passwordCount+2) "Password create response was mishandled: $shape."
+        foreach ($password in $script:keys | Where-Object id -in $savedIDs) { $password.passwordable_type='';$password.passwordable_id=0 }
+        . $job @assetRun
+        Assert-Certificate ($CertificateMigrationResults[0].ArchiveLinked -and $CertificateMigrationResults[0].KeyLinked -and $script:keys.Count -eq $passwordCount+2 -and
+            $CertificateMigrationResults[0].CertificatePasswordID -eq $savedIDs[0] -and $CertificateMigrationResults[0].KeyID -eq $savedIDs[1]) "Wrapped lookup/update did not reuse and attach the saved passwords: $shape."
+        $writes=$script:writes
+        . $job @assetRun
+        Assert-Certificate ($script:writes -eq $writes) "Wrapped password resume repeated writes: $shape."
+    }
+    # Already committed creates with empty/lost responses are reconciled by name
+    # and verified value, without another POST or a false save failure.
+    foreach ($response in @('Empty','ErrorAfterCommit')) {
+        $script:passwordCreateResponse=$response;$wrapperRow.id=[string]$wrapperID;$wrapperID++
+        $wrapperRow | Export-Csv -LiteralPath $csv -NoTypeInformation
+        $passwordCount=$script:keys.Count
+        . $job @assetRun
+        Assert-Certificate ($CertificateMigrationResults[0].ArchiveStatus -eq 'Imported' -and $CertificateMigrationResults[0].ArchiveLinked -and
+            $CertificateMigrationResults[0].KeyStatus -eq 'Imported' -and $CertificateMigrationResults[0].KeyLinked -and $script:keys.Count -eq $passwordCount+2 -and
+            @(Get-HuduCertificateManualActions $CertificateMigrationResults).Count -eq 0) "Committed password create was not reconciled: $response."
+    }
+    $script:passwordCreateResponse='Normal'
+    foreach ($response in @('Empty','WrongCompany','Multiple','MissingValue')) {
+        $script:passwordDetailMode=$response;$writes=$script:writes
+        . $job @assetRun
+        Assert-Certificate ($CertificateMigrationResults[0].ArchiveStatus -eq 'Failed' -and $CertificateMigrationResults[0].KeyStatus -eq 'Failed' -and $script:writes -eq $writes) "Unverified password details allowed writes or were claimed as imported: $response."
+    }
+    $script:passwordDetailMode='Normal'
+    . $job @assetRun
+    Assert-Certificate ($CertificateMigrationResults[0].ArchiveLinked -and $CertificateMigrationResults[0].KeyLinked) 'Valid wrapped password details did not recover after an incomplete response.'
+    $script:passwordResponseShape='Wrapped'
 
     # Reconcile website POSTs that commit before the response fails, including
     # a partial native save and an unreadable refresh that prohibits writes.
