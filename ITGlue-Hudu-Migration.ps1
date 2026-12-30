@@ -133,7 +133,6 @@ $huduCoreFeatureCheck = Test-HuduMigrationCoreFeatureAvailability `
     -ImportPasswordFolders $importPasswordFolders `
     -ImportChecklists $importChecklists `
     -ImportConfigInterfaces $ImportConfigInterfaces `
-    -AdditionalRequiredFeatures @($(if ($ImportDomains -eq $true -and $CertificatesAsAssets -and $CurrentVersion -ge [version]'2.51.0') { 'Asset' })) `
     -Detailed
 
 foreach ($featureCheck in @($huduCoreFeatureCheck.Features)) {
@@ -221,7 +220,8 @@ try {$migrationrecord = Set-MigrationRecord} catch {}
 $HuduCompanies = Get-HuduCompanies
 
 #Check for Company Resume
-if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Companies.json")) {
+$companyResumeAvailable=$ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Companies.json")
+if ($companyResumeAvailable) {
     Write-Host "Loading Previous Companies Migration"
     $MatchedCompanies = Get-Content "$MigrationLogs\Companies.json" -raw | Out-String | ConvertFrom-Json
 } else {
@@ -364,6 +364,22 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Companies.json")) {
         Write-Host "locations scoped... $OriginalLocationsCount => $($ITGLocations.count)"
     }
 
+}
+
+# Scope and export are now known, while destination company writes have not
+# started. Reserve the certificate layout only for rows that can be migrated.
+. "$PSScriptRoot/Public/Jobs/Check-LayoutCollisions.ps1" -CertificatesOnly
+if ($PreflightCollisionFound) {
+    Write-Host 'Exiting before company imports because certificate layout preflight failed.' -ForegroundColor Red
+    Stop-ITGlueExportBootstrapJobIfRunning
+    exit 1
+}
+if (@($PreflightCertificateTargetLayouts).Count -and -not (Test-HuduMigrationCoreFeatureAvailability -RequiredFeatures @([pscustomobject]@{Feature='Asset';Reasons=@('certificate asset import')}))) {
+    Write-Host 'Certificate asset import requires the Hudu Asset feature.' -ForegroundColor Red
+    exit 1
+}
+
+if (-not $companyResumeAvailable) {
     # Import Companies
     $UnmappedCompanyCount = ($MatchedCompanies | Where-Object { $_.Matched -eq $false } | measure-object).count
     if ($ImportCompanies -eq $true -and $UnmappedCompanyCount -gt 0) {

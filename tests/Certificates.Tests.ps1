@@ -89,6 +89,14 @@ foreach ($value in @('user:password@example.com','https://user:password@example.
 
 $script:sites = @(); $script:keys = @(); $script:relations = @(); $script:writes = 0; $script:reads = 0
 $script:failWebsite = $false; $script:failKey = $false; $script:failRelation = $false; $script:relationNoResponse=$false; $script:partialRead = $false; $script:failArchive = $false; $script:failAllWebsites = $false; $script:nextSiteID=100
+$script:requestOptions=[pscustomobject]@{SkipPostRetry=$false;SkipRetry=$false;ErrorMode='Throw'}
+$script:requestOptionCalls=0;$script:websiteCommitThenError='';$script:websiteAttempts=0;$script:websiteFailRefresh=$false;$script:passwordListOmitsValue=$false;$script:relationCommitThenError=$false
+function Set-HuduRequestOption {
+    [CmdletBinding()]param([bool]$SkipPostRetry)
+    $script:requestOptionCalls++
+    if ($PSBoundParameters.ContainsKey('SkipPostRetry')) { $script:requestOptions.SkipPostRetry=$SkipPostRetry }
+    [pscustomobject]@{SkipPostRetry=$script:requestOptions.SkipPostRetry;SkipRetry=$script:requestOptions.SkipRetry;ErrorMode=$script:requestOptions.ErrorMode}
+}
 function Get-HuduWebsites {
     [CmdletBinding()]param()
     $script:reads++
@@ -97,12 +105,20 @@ function Get-HuduWebsites {
 }
 function New-HuduWebsite {
     [CmdletBinding()]param($CompanyId,$Name,$TrackingMode,$ManualSSL,$SSLCertificate,$DisableUptime,$DisableDNS,$DisableSSL,$DisableWhois,$EnableDMARC,$EnableDKIM,$EnableSPF,$Paused,$Notes)
+    Assert-Certificate $script:requestOptions.SkipPostRetry 'Website POST retries were enabled.'
+    $script:websiteAttempts++
     if ($script:failAllWebsites -or ($script:failWebsite -and $ManualSSL)) { throw "API rejected $SSLCertificate" }
     Assert-Certificate ($SSLCertificate -notlike '*PRIVATE KEY*') 'SSL API received private key.'
     $script:writes++
     $script:nextSiteID++
     $site=[pscustomobject]@{id=$script:nextSiteID;company_id=$CompanyId;name=$Name;notes=$Notes;manual_ssl=$ManualSSL;ssl_certificate=$SSLCertificate;tracking_mode=$TrackingMode;archived=$false;disable_ssl=$DisableSSL;disable_dns=$DisableDNS;disable_uptime=$DisableUptime;paused=$Paused}
     $script:sites += $site
+    if ($script:websiteCommitThenError) {
+        if ($script:websiteCommitThenError -eq 'Partial') { $site.manual_ssl=$false; $site.ssl_certificate='' }
+        $script:websiteCommitThenError=''
+        if ($script:websiteFailRefresh) { $script:partialRead=$true }
+        throw 'Simulated lost website response after commit.'
+    }
     @{website=$site}
 }
 function Set-HuduWebsite {
@@ -115,12 +131,19 @@ function Set-HuduWebsite {
     @{website=$site}
 }
 function Get-HuduPasswords {
-    [CmdletBinding()]param($CompanyId,$Name)
+    [CmdletBinding()]param($CompanyId,$Name,$Id)
     $script:reads++
-    @{asset_passwords=@($script:keys | Where-Object { $_.company_id -eq $CompanyId -and $_.name -eq $Name })}
+    if ($Id) {
+        $key=$script:keys | Where-Object id -eq $Id
+        return @{asset_password=@{id=$key.id;company_id=$key.company_id;name=$key.name;description=$key.description;password=$key.value}}
+    }
+    $found=@($script:keys | Where-Object { $_.company_id -eq $CompanyId -and $_.name -eq $Name })
+    if ($script:passwordListOmitsValue) { $found=@($found | Select-Object id,company_id,name,description) }
+    @{asset_passwords=$found}
 }
 function New-HuduPassword {
     [CmdletBinding()]param($CompanyId,$Name,$Password,$Description,$InPortal)
+    Assert-Certificate $script:requestOptions.SkipPostRetry 'Password POST retries were enabled.'
     if (($script:failKey -and $Name -like '* - private key*') -or ($script:failArchive -and $Name -like '* - certificate*')) { throw "API rejected $Password" }
     Assert-Certificate ($InPortal -eq $false -and -not [string]::IsNullOrWhiteSpace($Password)) 'Original material was empty or exposed to portal.'
     $script:writes++
@@ -130,10 +153,12 @@ function New-HuduPassword {
 }
 function New-HuduRelation {
     [CmdletBinding()]param($FromableType,$FromableID,$ToableType,$ToableID,$Description)
+    Assert-Certificate $script:requestOptions.SkipPostRetry 'Relation POST retries were enabled.'
     if ($script:failRelation) { throw 'Relation failed.' }
     $script:writes++
     $relation=@{id=($script:relations.Count+300);from=$FromableID;to=$ToableID;fromType=$FromableType}
     $script:relations += $relation
+    if ($script:relationCommitThenError) { $script:relationCommitThenError=$false; throw 'Simulated lost relation response after commit.' }
     if (-not $script:relationNoResponse) { $relation }
 }
 $temp = Join-Path ([IO.Path]::GetTempPath()) "CertificateTests-$([guid]::NewGuid())"
@@ -151,6 +176,7 @@ try {
     . $job @run -HuduVersion $null
     Assert-Certificate ($script:reads -eq 0 -and $script:writes -eq 0) 'Disabled/version gate touched Hudu.'
     . $job @run -PlanOnly
+    Assert-Certificate ($script:requestOptionCalls -eq 0) 'Preview or disabled jobs changed request options.'
     Assert-Certificate ($CertificateMigrationResults.Count -eq 1 -and $CertificateMigrationResults[0].CompanyID -eq 20) 'Scoped CSV mapping failed.'
     Assert-Certificate ($script:reads -eq 0 -and $script:writes -eq 0) 'PlanOnly touched Hudu.'
     Assert-Certificate (-not (Test-Path (Join-Path $temp 'Certificates.json'))) 'PlanOnly changed the live checkpoint.'
@@ -163,6 +189,7 @@ try {
     Assert-Certificate ($CertificateMigrationResults[0].CompanyID -eq 20) 'A valid name match was blocked by duplicate global names or mapped destinations.'
     @(@{ITGID='4';Name='Old out-of-scope review';Organization=$unknown.organization;CompanyID=0;Status='Review';HuduID=0;KeyStatus='None'}) | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $temp 'Certificates.json')
     . $job @run
+    Assert-Certificate (-not $script:requestOptions.SkipPostRetry -and -not $script:requestOptions.SkipRetry -and $script:requestOptions.ErrorMode -eq 'Throw') 'Website mode did not restore the caller request policy.'
     Assert-Certificate ($CertificateMigrationResults[0].Status -eq 'Imported' -and $CertificateMigrationResults[0].KeyStatus -eq 'Imported' -and $CertificateMigrationResults[0].KeyLinked) 'Pair import failed.'
     Assert-Certificate ($script:sites.Count -eq 1 -and $script:keys.Count -eq 1 -and $script:relations.Count -eq 1) 'Native import created redundant archive storage.'
     Assert-Certificate ($script:sites[0].disable_ssl -eq 'false' -and $script:sites[0].disable_uptime -and $script:sites[0].disable_dns -eq 'true') 'SSL-only monitoring flags were wrong.'
@@ -349,6 +376,7 @@ try {
     }
     function New-HuduAssetLayout {
         [CmdletBinding()]param($Name,$Icon,$Color,$IconColor,$Fields)
+        Assert-Certificate $script:requestOptions.SkipPostRetry 'Layout POST retries were enabled.'
         $script:assetWrites++
         $fieldID=0
         foreach ($field in $Fields) { $fieldID++; $field.id=$fieldID }
@@ -391,6 +419,7 @@ try {
     }
     function New-HuduAsset {
         [CmdletBinding()]param($CompanyId,$AssetLayoutId,$Name,$Fields)
+        Assert-Certificate $script:requestOptions.SkipPostRetry 'Asset POST retries were enabled.'
         $script:assetAttempts++
         if ($script:assetWriteFailure) { throw "Rejected asset payload: $($Fields | ConvertTo-Json -Depth 5)" }
         $isFull=$Fields[0].Contains('Certificate')
@@ -502,12 +531,14 @@ try {
     $secretField.field_type='Text';$assetWrites=$script:assetWrites;$blocked=$false
     try { . $job @assetRun } catch {$blocked=$true}
     Assert-Certificate ($blocked -and $script:assetWrites -eq $assetWrites) 'Changed confidential field type allowed secret writes.'
+    Assert-Certificate (-not $script:requestOptions.SkipPostRetry) 'Failed asset layout verification leaked the temporary request policy.'
     $secretField.field_type='Password'
 
     # Exercise the real certificate collision check, including planned layouts.
     $collisionSource=Get-Content "$repoRoot/Public/Jobs/Check-LayoutCollisions.ps1" -Raw
     $collisionPhase=[scriptblock]::Create($collisionSource.Substring($collisionSource.IndexOf('$PreflightCertificateTargetLayouts = @()')))
     $MigrationLogs=$assetRoot;$CurrentVersion=[version]'2.51.0';$ImportDomains=$true;$CertificatesAsAssets=$true;$HuduBaseDomain='https://fixture.hudu.test'
+    $CertificatesOnly=$true;$ITGlueExportPath=$temp;$MatchedCompanies=$mapping;$ImportCompanies=$false
     $PreflightFlexibleTargetLayouts=@();$PreflightConfigurationTargetLayouts=@();$PreflightOutlierTargetLayouts=@();$PreflightHuduLayouts=$null;$PreflightCollisionFound=$false
     . $collisionPhase 6>$null 3>$null
     Assert-Certificate (-not $PreflightCollisionFound -and $PreflightCertificateTargetLayouts.Count -eq 1) 'Owned certificate layout was rejected on resume.'

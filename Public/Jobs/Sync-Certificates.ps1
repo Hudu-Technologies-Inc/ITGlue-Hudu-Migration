@@ -174,9 +174,10 @@ function Save-HuduCertificateResults {
 function Save-HuduCertificatePassword {
     [CmdletBinding()]
     param([int]$CompanyID, [string]$Name, [string]$Value, [string]$Marker, [string]$Identity)
-    # Reuse owned passwords; a changed source certificate or a name collision
-    # gets a deterministic suffix rather than overwriting an existing secret.
-    foreach ($candidateName in @($Name, "$Name [$($Identity.Substring(0,12))]")) {
+    # Check the actual value as well as ownership. A key can change without
+    # changing the certificate fingerprint used by older ownership markers.
+    $valueHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($Value)))
+    foreach ($candidateName in @($Name, "$Name [$($Identity.Substring(0,12))]", "$Name [$($Identity.Substring(0,12))-$($valueHash.Substring(0,12))]")) {
         $readErrors = @()
         $passwords = @(Get-HuduPasswords -CompanyId $CompanyID -Name $candidateName -ErrorAction Stop -ErrorVariable readErrors | ForEach-Object {
             (Get-HuduCompanyProperty $_ 'asset_passwords') ?? (Get-HuduCompanyProperty $_ 'asset_password') ?? $_
@@ -186,7 +187,19 @@ function Save-HuduCertificatePassword {
         if ($readErrors.Count) { throw 'Password lookup failed.' }
         if ($passwords.Count) {
             $owned = @($passwords | Where-Object { ([string](Get-HuduCompanyProperty $_ 'description')).Contains($Marker) })
-            if ($owned.Count -eq 1) { return $owned[0] }
+            if ($owned.Count -eq 1) {
+                $password = $owned[0]
+                $savedValue = (Get-HuduCompanyProperty $password 'password') ?? (Get-HuduCompanyProperty $password 'value')
+                if ($null -eq $savedValue) {
+                    $password = Get-HuduPasswords -Id $password.id -ErrorAction Stop -ErrorVariable readErrors
+                    $password = (Get-HuduCompanyProperty $password 'asset_password') ?? $password
+                    if ($readErrors.Count -or [string](Get-HuduCompanyProperty $password 'id') -ne [string]$owned[0].id -or
+                        [string](Get-HuduCompanyProperty $password 'company_id') -ne [string]$CompanyID) { throw 'Password value lookup failed.' }
+                    $savedValue = (Get-HuduCompanyProperty $password 'password') ?? (Get-HuduCompanyProperty $password 'value')
+                }
+                if ($null -eq $savedValue) { throw 'Password value could not be verified.' }
+                if ([string]$savedValue -ceq $Value) { return $password }
+            }
             continue
         }
         $writeErrors = @()
@@ -391,16 +404,16 @@ function New-HuduCertificateAsset {
     return $asset
 }
 
-function Confirm-HuduCertificateAssetRelation {
-    param([int]$AssetID, [int]$PasswordID)
+function Confirm-HuduCertificateRelation {
+    param([ValidateSet('Asset','Website')][string]$FromType, [int]$FromID, [int]$PasswordID)
     $find={
         $errors=@()
-        $relations=@(Get-HuduRelations -FromableType Asset -FromableId $AssetID -ToableType AssetPassword -ToableId $PasswordID -ErrorAction Stop -ErrorVariable errors | ForEach-Object {
+        $relations=@(Get-HuduRelations -FromableType $FromType -FromableId $FromID -ToableType AssetPassword -ToableId $PasswordID -ErrorAction Stop -ErrorVariable errors | ForEach-Object {
             (Get-HuduCompanyProperty $_ 'relations') ?? (Get-HuduCompanyProperty $_ 'relation') ?? $_
         })
         if ($errors.Count) { throw 'Could not verify certificate asset relations.' }
         @($relations | Where-Object {
-            (Get-HuduCompanyProperty $_ 'fromable_type') -eq 'Asset' -and [string](Get-HuduCompanyProperty $_ 'fromable_id') -eq [string]$AssetID -and
+            (Get-HuduCompanyProperty $_ 'fromable_type') -eq $FromType -and [string](Get-HuduCompanyProperty $_ 'fromable_id') -eq [string]$FromID -and
             (Get-HuduCompanyProperty $_ 'toable_type') -eq 'AssetPassword' -and [string](Get-HuduCompanyProperty $_ 'toable_id') -eq [string]$PasswordID
         }).Count -gt 0
     }
@@ -408,13 +421,44 @@ function Confirm-HuduCertificateAssetRelation {
     if ($canRead -and (& $find)) { return $true }
     try {
         $errors=@()
-        $relation=New-HuduRelation -FromableType Asset -FromableID $AssetID -ToableType AssetPassword -ToableID $PasswordID `
-            -Description 'Certificate asset fallback material' -ErrorAction Stop -ErrorVariable errors
+        $relation=New-HuduRelation -FromableType $FromType -FromableID $FromID -ToableType AssetPassword -ToableID $PasswordID `
+            -Description 'Imported ITGlue certificate material' -ErrorAction Stop -ErrorVariable errors
         if (-not $errors.Count -and $relation) { return $true }
     } catch { }
     # Some successful writes have no response body, or fail after commit.
     if ($canRead) { return (& $find) }
     return $false
+}
+
+function Get-HuduCertificateWebsites {
+    $errors=@()
+    $websites=@(Get-HuduWebsites -ErrorAction Stop -ErrorVariable errors | ForEach-Object {
+        (Get-HuduCompanyProperty $_ 'websites') ?? (Get-HuduCompanyProperty $_ 'website') ?? $_
+    })
+    if ($errors.Count) { throw 'Incomplete website collection.' }
+    return $websites
+}
+
+function Find-HuduCertificateWebsite {
+    param([object[]]$Websites, $Plan, [string]$Marker)
+    $owned=@($Websites | Where-Object {
+        [string](Get-HuduCompanyProperty $_ 'company_id') -eq [string]$Plan.CompanyID -and
+        ([string](Get-HuduCompanyProperty $_ 'notes')).Contains($Marker) -and
+        (Get-HuduCompanyProperty $_ 'archived') -notin @($true,'true') -and
+        -not (Get-HuduCompanyProperty $_ 'archived_at') -and
+        (Get-HuduCompanyProperty $_ 'tracking_mode') -ne 'domain'
+    })
+    if ($owned.Count -gt 1) { throw 'Multiple websites match this source certificate.' }
+    if ($owned.Count) { return $owned[0] }
+}
+
+function Set-HuduCertificateWebsiteResult {
+    param($Plan, $Website, [bool]$NativeSSL)
+    $Plan.Website=[string]$Website.name
+    if ($Plan.Website -like '*.authenticationkey.invalid') { $Plan.WebsiteSource='SourceID'; $Plan.Internal=$true }
+    $Plan.HuduID=[int]$Website.id
+    $Plan.WebsiteStatus='Imported'
+    $Plan.SSLStatus=if ($NativeSSL) {'Imported'} else {'Disabled'}
 }
 
 function Save-HuduCertificateAssetFallback {
@@ -432,6 +476,7 @@ function Save-HuduCertificateAssetFallback {
         try {
             $password=Save-HuduCertificatePassword -CompanyID $Plan.CompanyID -Name "ITGlue SSL $($Plan.ITGID) - $($Plan.Name) - $($part.Suffix)" `
                 -Value $part.Value -Marker $part.Marker -Identity $part.Identity
+            if ($Plan.($part.ID) -ne [int]$password.id) { $Plan.($part.Target)=0; $Plan.($part.Flag)=$false }
             $Plan.($part.ID)=[int]$password.id
             $Plan.($part.Status)='Imported'
         } catch {
@@ -448,7 +493,7 @@ function Save-HuduCertificateAssetFallback {
         $Plan.($part.Flag)=$Plan.($part.Target) -eq $Plan.AssetID
         if (-not $Plan.($part.Flag)) {
             try {
-                if (-not (Confirm-HuduCertificateAssetRelation -AssetID $Plan.AssetID -PasswordID $Plan.($part.ID))) { throw 'Certificate asset relation could not be verified.' }
+                if (-not (Confirm-HuduCertificateRelation -FromType Asset -FromID $Plan.AssetID -PasswordID $Plan.($part.ID))) { throw 'Certificate asset relation could not be verified.' }
                 $Plan.($part.Flag)=$true
                 $Plan.($part.Target)=$Plan.AssetID
             } catch { $Plan.Reason += ' A saved password could not be linked to the asset; retry the job.' }
@@ -578,15 +623,7 @@ if ($certificateRows.Count -and @('id','organization' | Where-Object {
 $certificateSkippedIDs=@()
 $certificateWork = @()
 foreach ($certificateRow in $certificateRows) {
-    $certificateOrgKey=Get-HuduCompanyNameKey $certificateRow.organization
-    $certificateCompanies=@($CompanyMappings | Where-Object {
-        $source=Get-HuduCompanyProperty $_ 'ITGCompanyObject'
-        $sourceName=Get-HuduCompanyProperty (Get-HuduCompanyProperty $source 'attributes') 'name'
-        $certificateOrgKey -and $certificateOrgKey -in @(
-            (Get-HuduCompanyNameKey ([string](Get-HuduCompanyProperty $_ 'CompanyName')))
-            (Get-HuduCompanyNameKey ([string]$sourceName))
-        )
-    })
+    $certificateCompanies=@(Get-HuduCertificateCompanyMatches -Row $certificateRow -CompanyMappings $CompanyMappings)
     # The supplied matched-company list is the scope; global CSV names do not
     # establish ownership and must not generate review actions outside scope.
     if (-not $certificateCompanies.Count) { $certificateSkippedIDs += [string]$certificateRow.id; continue }
@@ -623,6 +660,17 @@ if ($PlanOnly) {
     Write-Host "Certificate plan: $($certificateWork.Count) ready; $(@($CertificateMigrationResults | Where-Object Status -eq Review).Count) need review. No Hudu requests made."
     return
 }
+# Let this job reconcile ambiguous creates before sending another POST. Keep
+# GET/PUT policies intact, and restore the caller's POST policy on every exit.
+$certificateRequestPolicy=$null
+$certificateRequestOption=Get-Command Set-HuduRequestOption -ListImported -ErrorAction Ignore
+try {
+if ($certificateRequestOption) {
+    if (-not $certificateRequestOption.Parameters.ContainsKey('SkipPostRetry')) { throw 'Update HuduAPI to support SkipPostRetry before importing certificates.' }
+    $certificateRequestPolicy=& $certificateRequestOption
+    if ($null -eq (Get-HuduCompanyProperty $certificateRequestPolicy 'SkipPostRetry')) { throw 'Could not read the HuduAPI POST retry policy.' }
+    $null=& $certificateRequestOption -SkipPostRetry $true
+}
 if ($CertificatesAsAssets) {
     $certificateState=@($certificateSaved | Where-Object { [string]$_.ITGID -notin @($CertificateMigrationResults.ITGID) -and -not ($_.Status -eq 'Review' -and [string]$_.ITGID -in $certificateSkippedIDs) }) + @($CertificateMigrationResults)
     Save-HuduCertificateResults -Results $certificateState -Path $certificateCheckpoint
@@ -644,11 +692,7 @@ if (-not (Get-Command New-HuduWebsite).Parameters.ContainsKey('TrackingMode')) {
 $certificateWebsitesReadable = $true
 $certificateWebsites = @()
 try {
-    $certificateReadErrors = @()
-    $certificateWebsites = @(Get-HuduWebsites -ErrorAction Stop -ErrorVariable certificateReadErrors | ForEach-Object {
-        (Get-HuduCompanyProperty $_ 'websites') ?? (Get-HuduCompanyProperty $_ 'website') ?? $_
-    })
-    if ($certificateReadErrors.Count) { throw 'Incomplete website collection.' }
+    $certificateWebsites = @(Get-HuduCertificateWebsites)
 } catch {
     # No website writes against an unverified collection, but vault archival
     # can proceed independently with its own scoped existence checks.
@@ -690,12 +734,11 @@ foreach ($certificateItem in $certificateWork) {
 
     $certificatePlan.SSLStatus='Unavailable'
     $certificateSite=$null
-    $certificateOwnedSites=@($certificateWebsites | Where-Object {
-        [string](Get-HuduCompanyProperty $_ 'company_id') -eq [string]$certificatePlan.CompanyID -and
-        ([string](Get-HuduCompanyProperty $_ 'notes')).Contains($certificateMarker) -and
-        (Get-HuduCompanyProperty $_ 'archived') -notin @($true,'true') -and
-        (Get-HuduCompanyProperty $_ 'tracking_mode') -ne 'domain'
-    } | Sort-Object @{Expression={if ((Get-HuduCompanyProperty $_ 'manual_ssl') -in @($true,'true')) {0} else {1}}},id)
+    $certificateOwnedSites=@()
+    if ($certificateWebsitesReadable) {
+        try { $certificateOwnedSites=@(Find-HuduCertificateWebsite -Websites $certificateWebsites -Plan $certificatePlan -Marker $certificateMarker) }
+        catch { $certificateWebsitesReadable=$false }
+    }
     $certificateAddresses=@($(if ($certificateOwnedSites.Count) { [string]$certificateOwnedSites[0].name }), $certificatePlan.Website, $certificatePlan.FallbackWebsite,
         "https://$($certificatePlan.ITGID)-$($certificatePlan.Fingerprint.Substring(0,12)).authenticationkey.invalid") | Where-Object {$_} | Select-Object -Unique
     $certificateModes=@($false)
@@ -704,6 +747,7 @@ foreach ($certificateItem in $certificateWork) {
         if (-not $certificateNativeSSL) { & $certificateSavePassword $certificatePasswords[0] }
         if (-not $certificateWebsitesReadable) { continue }
         foreach ($certificateAddress in $certificateAddresses) {
+            $certificateCandidateSite=$null
             $certificateAddressKey=[string](Get-HuduCompanyProperty (ConvertTo-HuduCertificateAddress $certificateAddress) 'Url')
             $certificateCandidateSites=@($certificateWebsites | Where-Object {
                 [string](Get-HuduCompanyProperty $_ 'company_id') -eq [string]$certificatePlan.CompanyID -and
@@ -761,18 +805,26 @@ foreach ($certificateItem in $certificateWork) {
                     $certificateCandidateSite=$certificateCreated
                 }
                 $certificateSite=$certificateCandidateSite
-                $certificatePlan.Website=[string]$certificateCandidateSite.name
-                if ($certificateAddress -like '*.authenticationkey.invalid') {
-                    $certificatePlan.WebsiteSource='SourceID'
-                    $certificatePlan.Internal=$true
-                }
-                $certificatePlan.HuduID=[int]$certificateCandidateSite.id
-                $certificatePlan.WebsiteStatus='Imported'
-                $certificatePlan.SSLStatus=if ($certificateNativeSSL) {'Imported'} else {'Disabled'}
+                Set-HuduCertificateWebsiteResult -Plan $certificatePlan -Website $certificateSite -NativeSSL $certificateNativeSSL
                 break
             } catch {
-                # Try the next unique source-ID address, then a website
-                # with SSL disabled. Never include API bodies in reports.
+                # A failed response can follow a committed write. Refresh before
+                # trying another address; incomplete inventories prohibit writes.
+                try {
+                    $certificateWebsites=@(Get-HuduCertificateWebsites)
+                    $certificateRecovered=Find-HuduCertificateWebsite -Websites $certificateWebsites -Plan $certificatePlan -Marker $certificateMarker
+                    if ($certificateRecovered) {
+                        if (((Get-HuduCompanyProperty $certificateRecovered 'manual_ssl') -in @($true,'true')) -eq $certificateNativeSSL) {
+                            $certificateSite=$certificateRecovered
+                            Set-HuduCertificateWebsiteResult -Plan $certificatePlan -Website $certificateSite -NativeSSL $certificateNativeSSL
+                        } else {
+                            # A partial native save may still need vault fallback,
+                            # but any further update must use this same record.
+                            $certificateAddresses=@([string]$certificateRecovered.name)
+                        }
+                        break
+                    }
+                } catch { $certificateWebsitesReadable=$false; break }
             }
         }
         if ($certificateSite) { break }
@@ -801,10 +853,7 @@ foreach ($certificateItem in $certificateWork) {
         $certificatePlan.($certificatePassword.Flag)=$certificateLinkedBefore
         if ($certificateLinkedBefore) { continue }
         try {
-            $certificateWriteErrors=@()
-            $certificateRelation=New-HuduRelation -FromableType Website -FromableID $certificatePlan.HuduID -ToableType AssetPassword -ToableID $certificatePasswordID `
-                -Description 'Imported ITGlue certificate material' -ErrorAction Stop -ErrorVariable certificateWriteErrors
-            if ($certificateWriteErrors.Count -or -not $certificateRelation) { throw 'No relation returned.' }
+            if (-not (Confirm-HuduCertificateRelation -FromType Website -FromID $certificatePlan.HuduID -PasswordID $certificatePasswordID)) { throw 'Website relation could not be verified.' }
             $certificatePlan.($certificatePassword.Flag)=$true
             $certificatePlan.($certificatePassword.Website)=$certificatePlan.HuduID
         } catch { $certificatePlan.Reason += ' A saved password could not be linked to the website; retry the job.' }
@@ -814,3 +863,8 @@ foreach ($certificateItem in $certificateWork) {
     Save-HuduCertificateResults -Results $certificateState -Path $certificateCheckpoint
 }
 Write-Host "Certificates: $(@($CertificateMigrationResults | Where-Object ArchiveStatus -eq Imported).Count) originals archived; $(@($CertificateMigrationResults | Where-Object SSLStatus -eq Imported).Count) native SSL records; $(@(Get-HuduCertificateManualActions -Results $CertificateMigrationResults).Count) need review. See Certificates.json." -ForegroundColor Cyan
+} finally {
+    if ($null -ne $certificateRequestPolicy -and $null -ne (Get-HuduCompanyProperty $certificateRequestPolicy 'SkipPostRetry')) {
+        $null=& $certificateRequestOption -SkipPostRetry ([bool]$certificateRequestPolicy.SkipPostRetry)
+    }
+}

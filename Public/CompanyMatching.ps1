@@ -15,6 +15,36 @@ function Get-HuduCompanyProperty {
     return $null
 }
 
+function Get-HuduCertificateCompanyMatches {
+    param($Row, [AllowEmptyCollection()][object[]]$CompanyMappings)
+    $key=Get-HuduCompanyNameKey ([string](Get-HuduCompanyProperty $Row 'organization'))
+    if (-not $key) { return }
+    $CompanyMappings | Where-Object {
+        $source=Get-HuduCompanyProperty $_ 'ITGCompanyObject'
+        $sourceName=Get-HuduCompanyProperty (Get-HuduCompanyProperty $source 'attributes') 'name'
+        $key -in @((Get-HuduCompanyNameKey ([string](Get-HuduCompanyProperty $_ 'CompanyName'))), (Get-HuduCompanyNameKey ([string]$sourceName)))
+    }
+}
+
+# Called after scope selection and export resolution, before company writes.
+# Pending companies count only when company import is enabled.
+function Test-HuduCertificateWorkPlanned {
+    param([string]$CsvPath, [AllowEmptyCollection()][object[]]$CompanyMappings, [bool]$IncludeUnmappedCompanies=$false)
+    if (-not $CompanyMappings.Count -or -not (Test-Path -LiteralPath $CsvPath -PathType Leaf)) { return $false }
+    $rows=@(Import-Csv -LiteralPath $CsvPath -Encoding utf8 -ErrorAction Stop)
+    foreach ($row in $rows) {
+        $id=[string](Get-HuduCompanyProperty $row 'id')
+        if ($id -notmatch '^[1-9]\d*$' -or @($rows | Where-Object { [string](Get-HuduCompanyProperty $_ 'id') -eq $id }).Count -ne 1) { continue }
+        $matches=@(Get-HuduCertificateCompanyMatches -Row $row -CompanyMappings $CompanyMappings | Where-Object {
+            $IncludeUnmappedCompanies -or [string](Get-HuduCompanyProperty $_ 'HuduID') -match '^[1-9]\d*$'
+        })
+        if ($matches.Count -and @('certificate','private_key','intermediate_chain','certificate_signing_request' | Where-Object {
+            -not [string]::IsNullOrWhiteSpace([string](Get-HuduCompanyProperty $row $_))
+        }).Count) { return $true }
+    }
+    return $false
+}
+
 function New-HuduCompanyNameLookup {
     param(
         [AllowNull()][AllowEmptyCollection()][object[]]$Companies

@@ -1,5 +1,6 @@
+param([switch]$CertificatesOnly)
 
-if ($true -eq $ImportFlexibleAssetLayouts -and -not ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\AssetLayouts.json"))) {
+if ($true -eq $ImportFlexibleAssetLayouts -and -not ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\AssetLayouts.json")) -and -not (Get-Variable CertificatesOnly -ValueOnly -ErrorAction Ignore)) {
     Write-Host "Pre-flight: checking IT Glue flexible asset layout names against existing Hudu asset layouts." -ForegroundColor Green
     $previousMigrationName = $MigrationName
     $MigrationName = "Flexible Asset Layouts"
@@ -42,7 +43,7 @@ if ($true -eq $ImportFlexibleAssetLayouts -and -not ($ResumeFound -eq $true -and
     }
 }
 
-if ($true -eq $ImportConfigurations -and -not ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Configurations.json"))) {
+if ($true -eq $ImportConfigurations -and -not ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Configurations.json")) -and -not (Get-Variable CertificatesOnly -ValueOnly -ErrorAction Ignore)) {
     Write-Host "Pre-flight: checking configuration asset layout names against existing Hudu asset layouts." -ForegroundColor Green
 
     $ConfigurationPrefix = $settings.ConPromptPrefix ?? $ConfigurationPrefix ?? ""
@@ -121,7 +122,7 @@ $PreflightOutlierTargetLayouts = @(
     }
 ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_.TargetName) }
 
-if (@($PreflightOutlierTargetLayouts).Count -gt 0) {
+if (@($PreflightOutlierTargetLayouts).Count -gt 0 -and -not $CertificatesOnly) {
     Write-Host "Pre-flight: checking location and contact asset layout names against existing Hudu asset layouts." -ForegroundColor Green
 
     $PreflightHuduLayouts = $PreflightHuduLayouts ?? $(Get-HuduAssetLayouts)
@@ -148,10 +149,12 @@ if (@($PreflightOutlierTargetLayouts).Count -gt 0) {
 $PreflightCertificateTargetLayouts = @()
 $certificatePreflightMode = Get-Variable CertificatesAsAssets -ValueOnly -ErrorAction Ignore
 $certificatePreflightVersion = Get-Variable CurrentVersion -ValueOnly -ErrorAction Ignore
-if ((Get-Variable ImportDomains -ValueOnly -ErrorAction Ignore) -eq $true -and $certificatePreflightMode -ne $false -and
+if ((Get-Variable CertificatesOnly -ValueOnly -ErrorAction Ignore) -and (Get-Variable ImportDomains -ValueOnly -ErrorAction Ignore) -eq $true -and $certificatePreflightMode -ne $false -and
     $certificatePreflightVersion -and [version]$certificatePreflightVersion -ge [version]'2.51.0') {
-    $PreflightCertificateTargetLayouts = @([pscustomobject]@{SourceType='Certificates';SourceName='Certificates';TargetName='Certificates';SourceId=$null})
     try {
+        $certificateWorkPlanned=Test-HuduCertificateWorkPlanned -CsvPath (Join-Path $ITGlueExportPath 'ssl-certificates.csv') -CompanyMappings @($MatchedCompanies) -IncludeUnmappedCompanies:($ImportCompanies -eq $true)
+        if ($certificateWorkPlanned) {
+        $PreflightCertificateTargetLayouts = @([pscustomobject]@{SourceType='Certificates';SourceName='Certificates';TargetName='Certificates';SourceId=$null})
         if (-not (Get-Command Get-HuduCertificateLayoutUpdate -ErrorAction Ignore)) { . "$PSScriptRoot/../LayoutFields.ps1" }
         $certificateLayoutPath = Join-Path $MigrationLogs 'CertificateAssetLayout.json'
         $certificateSavedLayout = if (Test-Path -LiteralPath $certificateLayoutPath) { @(Get-Content -LiteralPath $certificateLayoutPath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop)[0] } else { $null }
@@ -172,6 +175,7 @@ if ((Get-Variable ImportDomains -ValueOnly -ErrorAction Ignore) -eq $true -and $
         if (-not $certificateCollisionCheck.Success) {
             $PreflightCollisionFound = $true
             Write-Host 'Certificates layout collision: rename the existing layout or set CertificatesAsAssets to false.' -ForegroundColor Red
+        }
         }
     } catch {
         $PreflightCollisionFound = $true
