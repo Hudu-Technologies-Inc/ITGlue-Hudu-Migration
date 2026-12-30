@@ -87,7 +87,7 @@ function Get-ITGlueCertificatePlan {
     if (-not $plan.Name) { $plan.Name = "Certificate $id" }
     if ($plan.HasPrivateKey) { $plan.KeyStatus = 'Pending' }
     if (-not [string]::IsNullOrWhiteSpace($material.Archive)) { $plan.ArchiveStatus = 'Pending' }
-    if (-not $material.Archive -and -not $plan.HasPrivateKey) {
+    if ([string]::IsNullOrWhiteSpace($material.Archive) -and -not $plan.HasPrivateKey) {
         $plan.Status='Review'; $plan.Reason='No certificate, chain, CSR, or key material was supplied.'
     }
     $plan.ArchiveFingerprint = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($material.Archive)))
