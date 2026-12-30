@@ -10,15 +10,18 @@ function New-MigrationLayoutFields {
     switch ($LayoutType) {
         'Certificates' {
             $position = 0
-            foreach ($group in @(
-                @{Type='Password';Labels=@('Certificate','Private Key','Intermediate Chain','Certificate Signing Request')}
-                @{Type='Date';Labels=@('Issued At','Expires At')}
-                @{Type='Text';Labels=@('Host','Common Name','Subject','Organizational Unit','Issuer','Serial Number','Certificate Type','Public Key Algorithm','Signature Algorithm','Subject Alternative Names','Certificate SHA256','ITGlue ID','Source Fingerprint')}
+            foreach ($field in @(
+                @('Certificate Info','RichText'), @('Enable HTTPS Check','CheckBox'), @('Common Name','Text'),
+                @('Cert Issued','Date'), @('Cert Expires','Date'), @('Issuer','Text'),
+                @('Organization','Text'), @('Country','Text'), @('Subject Alternative Name','Text'),
+                @('Certificate','Password'), @('Serial','Text'), @('Signature Algorithm','Text'),
+                @('Enhanced Key Usage List','Text'), @('Notes','RichText'),
+                @('Private Key','Password'), @('Intermediate Chain','Password'), @('Certificate Signing Request','Password'),
+                @('Host','Text'), @('Subject','Text'), @('Organizational Unit','Text'), @('Certificate Type','Text'),
+                @('Public Key Algorithm','Text'), @('Certificate SHA256','Text'), @('ITGlue ID','Text'), @('Source Fingerprint','Text')
             )) {
-                foreach ($label in $group.Labels) {
-                    $position++
-                    @{label=$label;field_type=$group.Type;position=$position;show_in_list=($label -in @('Expires At','Certificate Type','Common Name'));expiration=($label -eq 'Expires At')}
-                }
+                $position++
+                @{label=$field[0];field_type=$field[1];position=$position;show_in_list=($field[0] -in @('Cert Expires','Certificate Type','Common Name'));expiration=($field[0] -eq 'Cert Expires')}
             }
             return
         }
@@ -341,4 +344,53 @@ function New-MigrationLayoutFields {
             )
         }
     }
+}
+
+# A read-only plan shared by collision preflight and the certificate job. Keep
+# field IDs/settings so extending a layout never replaces its existing data.
+function Get-HuduCertificateLayoutUpdate {
+    param([Parameter(Mandatory)]$Layout, [bool]$Owned = $false)
+    $fields = @((Get-HuduCompanyProperty $Layout 'fields') ?? (Get-HuduCompanyProperty $Layout 'asset_layout_fields') | Where-Object { $null -ne $_ } | ForEach-Object {
+        $copy = @{}
+        if ($_ -is [Collections.IDictionary]) {
+            foreach ($key in $_.Keys) { $copy[$key] = $_[$key] }
+        } else {
+            foreach ($property in $_.PSObject.Properties) { $copy[$property.Name] = $property.Value }
+        }
+        $copy
+    })
+    $expected = @(New-MigrationLayoutFields -LayoutType Certificates)
+    if (-not $Owned) {
+        # Only adopt the complete shared schema, never an unrelated layout that
+        # happens to have the same name. Extra user fields are preserved below.
+        foreach ($field in $expected[0..13]) {
+            $matches = @($fields | Where-Object label -eq $field.label)
+            if ($matches.Count -ne 1 -or ($matches[0].field_type -ine $field.field_type -and -not ($field.field_type -eq 'Password' -and $matches[0].field_type -ieq 'ConfidentialText'))) {
+                throw "Existing Certificates layout is incompatible: '$($field.label)' must be $($field.field_type)."
+            }
+        }
+    }
+    $aliases = @{'Cert Issued'='Issued At';'Cert Expires'='Expires At';'Subject Alternative Name'='Subject Alternative Names';'Serial'='Serial Number'}
+    $changed = $false
+    $position = [int](($fields | ForEach-Object { [int](Get-HuduCompanyProperty $_ 'position') } | Measure-Object -Maximum).Maximum)
+    foreach ($field in $expected) {
+        $matches = @($fields | Where-Object label -eq $field.label)
+        if (-not $matches.Count -and $Owned -and $aliases.ContainsKey($field.label)) {
+            $matches = @($fields | Where-Object label -eq $aliases[$field.label])
+        }
+        if ($matches.Count -gt 1) { throw "Certificates layout has duplicate '$($field.label)' fields." }
+        if ($matches.Count -and $matches[0].field_type -ine $field.field_type -and -not ($field.field_type -eq 'Password' -and $matches[0].field_type -ieq 'ConfidentialText')) {
+            throw "Certificates layout field '$($field.label)' must be $($field.field_type)."
+        }
+        if ($matches.Count) {
+            if ($matches[0].label -cne $field.label) { $matches[0].label = $field.label; $changed = $true }
+            if ($field.expiration -and (Get-HuduCompanyProperty $matches[0] 'expiration') -notin @($true,'true')) { $matches[0].expiration = $true; $changed = $true }
+        } else {
+            $position++
+            $field.position = $position
+            $fields += $field
+            $changed = $true
+        }
+    }
+    [pscustomobject]@{Fields=$fields;Changed=$changed}
 }

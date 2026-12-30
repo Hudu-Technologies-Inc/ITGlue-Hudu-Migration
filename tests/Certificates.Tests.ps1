@@ -2,6 +2,8 @@
 # Offline parser, scoped job, version gate, API failure, secret handling and resume checks.
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+Import-Module Microsoft.PowerShell.Management, Microsoft.PowerShell.Utility
+$PSModuleAutoLoadingPreference = 'None'
 $repoRoot = Split-Path $PSScriptRoot -Parent
 . "$repoRoot/Public/CompanyMatching.ps1"
 # Load the job's helper definitions without executing the migration.
@@ -23,7 +25,7 @@ function New-CertificateFixture {
     $rsa = [Security.Cryptography.RSA]::Create(2048)
     $cert = $null
     try {
-        $request = [Security.Cryptography.X509Certificates.CertificateRequest]::new("CN=$CommonName", $rsa, [Security.Cryptography.HashAlgorithmName]::SHA256, [Security.Cryptography.RSASignaturePadding]::Pkcs1)
+        $request = [Security.Cryptography.X509Certificates.CertificateRequest]::new("CN=$CommonName, OU=Test OU, O=Certificate Organization, C=US", $rsa, [Security.Cryptography.HashAlgorithmName]::SHA256, [Security.Cryptography.RSASignaturePadding]::Pkcs1)
         $request.CertificateExtensions.Add([Security.Cryptography.X509Certificates.X509BasicConstraintsExtension]::new([bool]$CA, $false, 0, $true))
         if ($Purpose) {
             $oids = [Security.Cryptography.OidCollection]::new()
@@ -48,6 +50,7 @@ $server = New-CertificateFixture -WithKey
 $plan = Get-ITGlueCertificatePlan $server
 Assert-Certificate ($plan.Status -eq 'Ready' -and $plan.Website -eq 'https://server.example.com') 'Server CN/SAN planning failed.'
 Assert-Certificate ($plan.Fingerprint.Length -eq 64 -and $plan.HasPrivateKey) 'Certificate identity/key presence was lost.'
+Assert-Certificate ($plan.OU -eq 'Test OU' -and $plan.SubjectOrganization -eq 'Certificate Organization' -and $plan.Country -eq 'US' -and $plan.EKU) 'Subject organization/country or EKU metadata was not parsed.'
 Assert-Certificate ($plan.TrackingMode -eq 'website' -and $plan.DisableNetworkChecks) 'Certificate should use SSL-only website tracking.'
 foreach ($case in @(
     @{CommonName='*.example.com';Names=@('*.example.com');Expected='https://wildcard.example.com'},
@@ -85,7 +88,7 @@ foreach ($value in @('user:password@example.com','https://user:password@example.
 }
 
 $script:sites = @(); $script:keys = @(); $script:relations = @(); $script:writes = 0; $script:reads = 0
-$script:failWebsite = $false; $script:failKey = $false; $script:failRelation = $false; $script:partialRead = $false; $script:failArchive = $false; $script:failAllWebsites = $false; $script:nextSiteID=100
+$script:failWebsite = $false; $script:failKey = $false; $script:failRelation = $false; $script:relationNoResponse=$false; $script:partialRead = $false; $script:failArchive = $false; $script:failAllWebsites = $false; $script:nextSiteID=100
 function Get-HuduWebsites {
     [CmdletBinding()]param()
     $script:reads++
@@ -129,15 +132,15 @@ function New-HuduRelation {
     [CmdletBinding()]param($FromableType,$FromableID,$ToableType,$ToableID,$Description)
     if ($script:failRelation) { throw 'Relation failed.' }
     $script:writes++
-    $relation=@{id=($script:relations.Count+300);from=$FromableID;to=$ToableID}
+    $relation=@{id=($script:relations.Count+300);from=$FromableID;to=$ToableID;fromType=$FromableType}
     $script:relations += $relation
-    $relation
+    if (-not $script:relationNoResponse) { $relation }
 }
 $temp = Join-Path ([IO.Path]::GetTempPath()) "CertificateTests-$([guid]::NewGuid())"
 $null = [IO.Directory]::CreateDirectory($temp)
 try {
     $source = @([pscustomobject]@{id=10;name='Source'},[pscustomobject]@{id=11;name='Outside'})
-    $mapping = @([pscustomobject]@{ITGID=10;HuduID=20;CompanyName='Renamed destination'})
+    $mapping = @([pscustomobject]@{ITGID=10;HuduID=20;CompanyName='Renamed destination';ITGCompanyObject=@{attributes=@{name='Source'}}})
     $outside = New-CertificateFixture -ID 2 -Organization Outside
     $csv = Join-Path $temp 'ssl-certificates.csv'
     @($server,$outside) | Export-Csv -LiteralPath $csv -NoTypeInformation
@@ -151,12 +154,21 @@ try {
     Assert-Certificate ($CertificateMigrationResults.Count -eq 1 -and $CertificateMigrationResults[0].CompanyID -eq 20) 'Scoped CSV mapping failed.'
     Assert-Certificate ($script:reads -eq 0 -and $script:writes -eq 0) 'PlanOnly touched Hudu.'
     Assert-Certificate (-not (Test-Path (Join-Path $temp 'Certificates.json'))) 'PlanOnly changed the live checkpoint.'
+    $unknown=$outside.PSObject.Copy();$unknown.id=4;$unknown.organization='Not in matched companies'
+    @($server,$outside,$unknown) | Export-Csv -LiteralPath $csv -NoTypeInformation
+    . $job @run -PlanOnly
+    Assert-Certificate ($CertificateMigrationResults.Count -eq 1 -and $CertificateMigrationResults[0].ITGID -eq '1') 'Names absent from matched companies created out-of-scope review actions.'
+    $duplicateMapping=@($mapping)+@([pscustomobject]@{ITGID=12;HuduID=21;CompanyName='Source'})
+    . $job @run -CompanyMappings $duplicateMapping -PlanOnly
+    Assert-Certificate ($CertificateMigrationResults[0].CompanyID -eq 20) 'A valid name match was blocked by duplicate global names or mapped destinations.'
+    @(@{ITGID='4';Name='Old out-of-scope review';Organization=$unknown.organization;CompanyID=0;Status='Review';HuduID=0;KeyStatus='None'}) | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $temp 'Certificates.json')
     . $job @run
     Assert-Certificate ($CertificateMigrationResults[0].Status -eq 'Imported' -and $CertificateMigrationResults[0].KeyStatus -eq 'Imported' -and $CertificateMigrationResults[0].KeyLinked) 'Pair import failed.'
     Assert-Certificate ($script:sites.Count -eq 1 -and $script:keys.Count -eq 1 -and $script:relations.Count -eq 1) 'Native import created redundant archive storage.'
     Assert-Certificate ($script:sites[0].disable_ssl -eq 'false' -and $script:sites[0].disable_uptime -and $script:sites[0].disable_dns -eq 'true') 'SSL-only monitoring flags were wrong.'
     Assert-Certificate ($CertificateMigrationResults[0].ArchiveStatus -eq 'NotNeeded' -and $CertificateMigrationResults[0].CertificatePasswordID -eq 0 -and $script:sites[0].ssl_certificate -ceq $server.certificate) 'Native SSL import changed the certificate or created an unnecessary archive.'
     Assert-Certificate (($script:keys | Where-Object name -like '* - private key').value -ceq $server.private_key) 'Original key text was changed in its archive.'
+    Assert-Certificate (@(Get-Content -LiteralPath (Join-Path $temp 'Certificates.json') -Raw | ConvertFrom-Json | Where-Object ITGID -eq 4).Count -eq 0) 'Skipped company left a stale out-of-scope review entry in the checkpoint.'
     $writes = $script:writes
     . $job @run
     Assert-Certificate ($script:writes -eq $writes) 'Resume duplicated a website, key or relation.'
@@ -174,7 +186,7 @@ try {
 
     $ambiguous = @($source) + @([pscustomobject]@{id=12;name='Source'})
     . $job @run -SourceOrganizations $ambiguous -PlanOnly
-    Assert-Certificate ($CertificateMigrationResults[0].Status -eq 'Review') 'An ambiguous organization was mapped.'
+    Assert-Certificate ($CertificateMigrationResults[0].Status -eq 'Ready' -and $CertificateMigrationResults[0].CompanyID -eq 20) 'Global duplicate organization names blocked a company already in the matched list.'
 
     # Failure after website creation retries the key without recreating website.
     $server | Export-Csv -LiteralPath $csv -NoTypeInformation
@@ -296,11 +308,11 @@ try {
     . $phase 6>$null
     Assert-Certificate ($script:reads -eq $reads -and $script:writes -eq $writes -and -not $certificateImportEnabled) 'Main version gate allowed the certificate phase.'
     Assert-Certificate ($jobs.Count -eq 2 -and $jobs[1] -eq 'Complete:Certificates and Private Keys') 'Main certificate job timer was not completed.'
-    $CurrentVersion=[version]'2.51.0';$ITGlueExportPath=$temp;$MigrationLogs=$temp;$CompaniesToMigrate=$mapping;$DisableWebsiteMonitoring=$false;$CertificatesAsAssets=$false
+    $CurrentVersion=[version]'2.51.0';$ITGlueExportPath=$temp;$MigrationLogs=$temp;$CompaniesToMigrate=$mapping;$MatchedCompanies=$mapping;$DisableWebsiteMonitoring=$false;$CertificatesAsAssets=$false
     $source | Export-Csv -LiteralPath (Join-Path $temp 'organizations.csv') -NoTypeInformation
     . $phase 3>$null 6>$null
     Assert-Certificate ($certificateImportEnabled -and $CertificateMigrationResults[0].Status -eq 'Failed') 'Main did not expose a certificate phase failure for manual review.'
-    $ManualActions=[Collections.ArrayList]@(@{ManualActionKey='CertificateImport:1';Type='Old'},@{ManualActionKey='Unrelated';Type='Unrelated'})
+    $ManualActions=[Collections.ArrayList]@(@{ManualActionKey='CertificateImport:1';Type='Old'},@{ManualActionKey='CertificateImport:9999';Type='Old outside scope'},@{ManualActionKey='Unrelated';Type='Unrelated'})
     $start=$mainSource.IndexOf('if ($certificateImportEnabled -and (Get-Command Get-HuduCertificateManualActions')
     $end=$mainSource.IndexOf('# Keep phase ordering and job tracking here;', $start)
     . ([scriptblock]::Create($mainSource.Substring($start,$end-$start)))
@@ -319,7 +331,7 @@ try {
     . ([scriptblock]::Create($mainSource.Substring($start,$end-$start))) 6>$null
     Assert-Certificate ($monitorCalls.Count -eq 1 -and $monitorCalls[0] -eq 101) 'Wrap-up re-enabled network checks for a certificate record.'
 
-    # Default asset mode stores all original material in confidential fields.
+    # Shared schema names plus confidential certificate/key/chain/CSR fields.
     $assetRoot=Join-Path $temp 'asset-mode'; $null=[IO.Directory]::CreateDirectory($assetRoot)
     . "$repoRoot/Public/LayoutFields.ps1"
     . "$repoRoot/Public/PreFlightTests.ps1"
@@ -328,6 +340,7 @@ try {
     Assert-Certificate ((Initialize-MigrationSettings ([pscustomobject]@{CertificatesAsAssets=$false})).CertificatesAsAssets -eq $false) 'Saved false certificate asset setting was lost.'
     $script:certificateLayouts=@();$script:certificateAssets=@();$script:assetWrites=0;$script:assetReads=0
     $script:assetWriteFailure=$false;$script:assetReadFailure=$false
+    $script:assetFailFullOnly=$false;$script:assetFailRefresh=$false;$script:assetCommitThenError='';$script:assetAttempts=0
     function Get-HuduAssetLayouts {
         [CmdletBinding()]param($LayoutId)
         $script:assetReads++
@@ -337,9 +350,38 @@ try {
     function New-HuduAssetLayout {
         [CmdletBinding()]param($Name,$Icon,$Color,$IconColor,$Fields)
         $script:assetWrites++
+        $fieldID=0
+        foreach ($field in $Fields) { $fieldID++; $field.id=$fieldID }
         $layout=[pscustomobject]@{id=700;name=$Name;fields=$Fields}
         $script:certificateLayouts += $layout
         @{asset_layout=$layout}
+    }
+    function Set-HuduAssetLayout {
+        [CmdletBinding()]param($Id,$Fields)
+        $script:assetWrites++
+        $layout=$script:certificateLayouts | Where-Object id -eq $Id
+        $fieldID=[int](($layout.fields | Measure-Object id -Maximum).Maximum)
+        foreach ($field in $Fields) { if (-not $field.ContainsKey('id')) { $fieldID++; $field.id=$fieldID } }
+        # Model the API's ID-preserving renames on existing asset responses.
+        foreach ($old in $layout.fields) {
+            $renamed=@($Fields | Where-Object { $_.id -eq $old.id -and $_.label -cne $old.label })
+            if ($renamed.Count) {
+                foreach ($asset in $script:certificateAssets) {
+                    foreach ($map in $asset.fields) {
+                        if ($map.Contains($old.label)) { $map[$renamed[0].label]=$map[$old.label]; $map.Remove($old.label) }
+                    }
+                }
+            }
+        }
+        $layout.fields=$Fields
+        @{asset_layout=$layout}
+    }
+    function Set-HuduAsset {
+        [CmdletBinding()]param($Id,$CompanyId,$ExistingAsset,$Fields)
+        $script:assetWrites++
+        $asset=$script:certificateAssets | Where-Object id -eq $Id
+        $asset.fields=$Fields
+        @{asset=$asset}
     }
     function Get-HuduAssets {
         [CmdletBinding()]param($CompanyId,$AssetLayoutId,[switch]$Archived)
@@ -349,10 +391,23 @@ try {
     }
     function New-HuduAsset {
         [CmdletBinding()]param($CompanyId,$AssetLayoutId,$Name,$Fields)
+        $script:assetAttempts++
         if ($script:assetWriteFailure) { throw "Rejected asset payload: $($Fields | ConvertTo-Json -Depth 5)" }
+        $isFull=$Fields[0].Contains('Certificate')
+        if ($script:assetFailFullOnly -and $isFull) {
+            if ($script:assetFailRefresh) { $script:assetReadFailure=$true }
+            throw 'Simulated rejection of the full asset payload.'
+        }
         $script:assetWrites++
+        if ($script:assetCommitThenError -eq 'Partial') {
+            $Fields=@(@{'ITGlue ID'=$Fields[0]['ITGlue ID'];'Source Fingerprint'=$Fields[0]['Source Fingerprint']})
+        }
         $asset=[pscustomobject]@{id=($script:certificateAssets.Count+800);company_id=$CompanyId;asset_layout_id=$AssetLayoutId;name=$Name;fields=$Fields;archived=$false}
         $script:certificateAssets += $asset
+        if (($script:assetCommitThenError -in @('Full','Partial') -and $isFull) -or ($script:assetCommitThenError -eq 'Minimal' -and -not $isFull)) {
+            $script:assetCommitThenError=''
+            throw 'Simulated 500 after the asset was committed.'
+        }
         @{asset=$asset}
     }
     $bundle=$server.PSObject.Copy();$bundle.intermediate_chain='ORIGINAL-CHAIN';$bundle.certificate_signing_request='ORIGINAL-CSR'
@@ -368,23 +423,64 @@ try {
     foreach ($label in @('Certificate','Private Key','Intermediate Chain','Certificate Signing Request')) {
         Assert-Certificate (@($script:certificateLayouts[0].fields | Where-Object { $_.label -eq $label -and $_.field_type -eq 'Password' }).Count -eq 1) "Missing confidential layout field: $label."
     }
-    Assert-Certificate (@($script:certificateLayouts[0].fields | Where-Object { $_.label -eq 'Expires At' -and $_.field_type -eq 'Date' -and $_.expiration }).Count -eq 1) 'Expiration date field was not added to expirations.'
+    $shared=[ordered]@{'Certificate Info'='RichText';'Enable HTTPS Check'='CheckBox';'Common Name'='Text';'Cert Issued'='Date';'Cert Expires'='Date';'Issuer'='Text';'Organization'='Text';'Country'='Text';'Subject Alternative Name'='Text';'Certificate'='Password';'Serial'='Text';'Signature Algorithm'='Text';'Enhanced Key Usage List'='Text';'Notes'='RichText'}
+    foreach ($label in $shared.Keys) {
+        Assert-Certificate (@($script:certificateLayouts[0].fields | Where-Object { $_.label -ceq $label -and $_.field_type -ceq $shared[$label] }).Count -eq 1) "Shared schema mismatch: $label."
+    }
+    Assert-Certificate (@($script:certificateLayouts[0].fields | Where-Object { $_.label -eq 'Cert Expires' -and $_.field_type -eq 'Date' -and $_.expiration }).Count -eq 1) 'Expiration date field was not added to expirations.'
     $asset=$script:certificateAssets[0]
+    Assert-Certificate ((Get-HuduCertificateAssetField $asset 'Enable HTTPS Check') -is [bool] -and (Get-HuduCertificateAssetField $asset 'Enable HTTPS Check') -eq $false) 'HTTPS checkbox was not an unchecked boolean.'
+    Assert-Certificate ((Get-HuduCertificateAssetField $asset 'Organization') -eq 'Certificate Organization' -and (Get-HuduCertificateAssetField $asset 'Country') -eq 'US' -and
+        (Get-HuduCertificateAssetField $asset 'Enhanced Key Usage List') -and (Get-HuduCertificateAssetField $asset 'Certificate Info') -like '<dl>*' -and (Get-HuduCertificateAssetField $asset 'Notes') -like '<p>*') 'New compatible asset fields were not populated.'
     Assert-Certificate ((Get-HuduCertificateAssetField $asset 'Certificate') -ceq $server.certificate -and (Get-HuduCertificateAssetField $asset 'Private Key') -ceq $server.private_key) 'Confidential asset fields changed certificate/key bytes.'
     Assert-Certificate ((Get-HuduCertificateAssetField $asset 'Intermediate Chain') -ceq 'ORIGINAL-CHAIN' -and (Get-HuduCertificateAssetField $asset 'Certificate Signing Request') -ceq 'ORIGINAL-CSR') 'Asset mode lost chain/CSR.'
-    Assert-Certificate ((Get-HuduCertificateAssetField $asset 'Expires At') -eq ([datetimeoffset]::Parse($assetResult.NotAfter)).UtcDateTime.ToString('yyyy-MM-dd') -and
-        (Get-HuduCertificateAssetField $asset 'Issued At') -eq ([datetimeoffset]::Parse($assetResult.NotBefore)).UtcDateTime.ToString('yyyy-MM-dd')) 'Asset validity dates are incorrect.'
-    Assert-Certificate (-not [string]::IsNullOrWhiteSpace((Get-HuduCertificateAssetField $asset 'Serial Number')) -and (Get-HuduCertificateAssetField $asset 'Certificate Type')) 'Certificate metadata was not parsed.'
+    Assert-Certificate ((Get-HuduCertificateAssetField $asset 'Cert Expires') -eq ([datetimeoffset]::Parse($assetResult.NotAfter)).UtcDateTime.ToString('yyyy-MM-dd') -and
+        (Get-HuduCertificateAssetField $asset 'Cert Issued') -eq ([datetimeoffset]::Parse($assetResult.NotBefore)).UtcDateTime.ToString('yyyy-MM-dd')) 'Asset validity dates are incorrect.'
+    Assert-Certificate (-not [string]::IsNullOrWhiteSpace((Get-HuduCertificateAssetField $asset 'Serial')) -and (Get-HuduCertificateAssetField $asset 'Certificate Type')) 'Certificate metadata was not parsed.'
     Assert-Certificate (@(Get-HuduCertificateManualActions $CertificateMigrationResults).Count -eq 0) 'Successful asset migration incorrectly requires website/password links.'
     $assetWrites=$script:assetWrites
     . $job @assetRun
     Assert-Certificate ($script:assetWrites -eq $assetWrites) 'Asset-mode resume repeated layout or asset creation.'
+
+    # Upgrade a layout from our previous release without replacing field IDs or
+    # changing confidential fields. Backfill only missing public metadata.
+    $legacyNames=@{'Cert Issued'='Issued At';'Cert Expires'='Expires At';'Subject Alternative Name'='Subject Alternative Names';'Serial'='Serial Number'}
+    $addedLabels=@('Certificate Info','Organization','Country','Enhanced Key Usage List')
+    $legacyFields=@(foreach ($field in $script:certificateLayouts[0].fields) {
+        if ($field.label -in $addedLabels) { continue }
+        $copy=@{}+$field
+        if ($legacyNames.ContainsKey($copy.label)) { $copy.label=$legacyNames[$copy.label] }
+        if ($copy.label -eq 'Certificate') { $copy.field_type='Password' }
+        $copy
+    }) + @(@{id=1000;label='Operator Tag';field_type='Text';position=1000})
+    $legacyCertificateID=($legacyFields | Where-Object label -eq 'Certificate').id
+    $legacyExpiryID=($legacyFields | Where-Object label -eq 'Expires At').id
+    $script:certificateLayouts[0].fields=$legacyFields
+    foreach ($label in $addedLabels) { $asset.fields[0].Remove($label) }
+    foreach ($label in $legacyNames.Keys) { $asset.fields[0][$legacyNames[$label]]=$asset.fields[0][$label]; $asset.fields[0].Remove($label) }
+    $asset.fields[0]['Notes']='<p>User notes</p>'; $asset.fields[0]['Enable HTTPS Check']=$true; $asset.fields[0]['Operator Tag']='keep me'
+    . $job @assetRun
+    Assert-Certificate ($CertificateMigrationResults[0].AssetStatus -eq 'Imported' -and $script:certificateAssets.Count -eq 1) 'Legacy schema upgrade duplicated or rejected an existing asset.'
+    $legacyField=$script:certificateLayouts[0].fields | Where-Object label -eq 'Certificate'
+    Assert-Certificate ($legacyField.id -eq $legacyCertificateID -and $legacyField.field_type -eq 'Password' -and
+        ($script:certificateLayouts[0].fields | Where-Object label -eq 'Cert Expires').id -eq $legacyExpiryID) 'Legacy schema upgrade replaced confidential/date field IDs or types.'
+    Assert-Certificate ((Get-HuduCertificateAssetField $asset 'Certificate') -ceq $server.certificate -and
+        (Get-HuduCertificateAssetField $asset 'Private Key') -ceq $server.private_key) 'Legacy upgrade lost certificate/key material.'
+    Assert-Certificate ((Get-HuduCertificateAssetField $asset 'Organization') -eq 'Certificate Organization' -and (Get-HuduCertificateAssetField $asset 'Notes') -eq '<p>User notes</p>' -and
+        (Get-HuduCertificateAssetField $asset 'Enable HTTPS Check') -eq $true -and (Get-HuduCertificateAssetField $asset 'Operator Tag') -eq 'keep me') 'Metadata backfill changed existing user fields or tracking preferences.'
+    $assetWrites=$script:assetWrites
+    . $job @assetRun
+    Assert-Certificate ($script:assetWrites -eq $assetWrites) 'Legacy schema resume repeated updates.'
+    $htmlPlan=Get-ITGlueCertificatePlan $bundle
+    $htmlPlan.CommonName='<script>unsafe</script>'; $htmlPlan.Reason='A & B <note>'
+    $htmlFields=Get-HuduCertificateAssetFields -Plan $htmlPlan -Material (Get-ITGlueCertificateMaterial $bundle)
+    Assert-Certificate ($htmlFields['Certificate Info'] -notlike '*<script>*' -and $htmlFields['Certificate Info'] -like '*&lt;script&gt;*' -and $htmlFields['Notes'] -like '*A &amp; B &lt;note&gt;*') 'Rich text metadata was not HTML escaped.'
     $snapshot=Get-Content -LiteralPath (Join-Path $assetRoot 'Certificates.json') -Raw
     Assert-Certificate ($snapshot -notmatch 'BEGIN (CERTIFICATE|PRIVATE KEY)' -and -not $snapshot.Contains('ORIGINAL-CHAIN')) 'Asset checkpoint exposed confidential fields.'
     $conflict | Export-Csv -LiteralPath $csv -NoTypeInformation
     $script:assetWriteFailure=$true
     . $job @assetRun
-    Assert-Certificate ($CertificateMigrationResults[0].Status -eq 'Failed' -and (Get-Content -LiteralPath (Join-Path $assetRoot 'Certificates.json') -Raw) -notmatch 'BEGIN CERTIFICATE') 'Asset failure was not reported safely.'
+    Assert-Certificate ($CertificateMigrationResults[0].AssetStatus -eq 'Failed' -and $CertificateMigrationResults[0].ArchiveStatus -eq 'Imported' -and (Get-Content -LiteralPath (Join-Path $assetRoot 'Certificates.json') -Raw) -notmatch 'BEGIN CERTIFICATE') 'Asset failure was not reported safely or lost fallback material.'
     $script:assetWriteFailure=$false;$script:assetReadFailure=$true
     . $job @assetRun 2>$null
     Assert-Certificate ($script:assetWrites -eq $assetWrites -and $CertificateMigrationResults[0].Status -eq 'Failed') 'Partial asset lookup allowed writes.'
@@ -396,8 +492,8 @@ try {
     . $job @assetRun
     Assert-Certificate ($CertificateMigrationResults[0].AssetStatus -eq 'Imported' -and (Get-HuduCertificateAssetField $script:certificateAssets[-1] 'Certificate') -ceq $unparsed.certificate -and
         (Get-HuduCertificateAssetField $script:certificateAssets[-1] 'Private Key') -ceq $unparsed.private_key) 'Asset mode excluded unparsed certificate/key material.'
-    Assert-Certificate ((Get-HuduCertificateAssetField $script:certificateAssets[-1] 'Expires At') -eq '2027-01-02' -and
-        (Get-HuduCertificateAssetField $script:certificateAssets[-1] 'Issued At') -eq '2025-01-02' -and (Get-HuduCertificateAssetField $script:certificateAssets[-1] 'Organizational Unit') -eq 'Export OU') 'Exported metadata/date fallback failed.'
+    Assert-Certificate ((Get-HuduCertificateAssetField $script:certificateAssets[-1] 'Cert Expires') -eq '2027-01-02' -and
+        (Get-HuduCertificateAssetField $script:certificateAssets[-1] 'Cert Issued') -eq '2025-01-02' -and (Get-HuduCertificateAssetField $script:certificateAssets[-1] 'Organizational Unit') -eq 'Export OU') 'Exported metadata/date fallback failed.'
     [pscustomobject]@{id=94;organization='Source';private_key='KEY-ONLY-ASSET'} | Export-Csv -LiteralPath $csv -NoTypeInformation
     . $job @assetRun
     Assert-Certificate ($CertificateMigrationResults[0].AssetStatus -eq 'Imported' -and -not $CertificateMigrationResults[0].HasCertificateMaterial -and
@@ -419,14 +515,129 @@ try {
     . $collisionPhase 6>$null 3>$null
     Assert-Certificate $PreflightCollisionFound 'Certificate layout did not collide with a planned flexible asset layout.'
     $PreflightFlexibleTargetLayouts=@();$MigrationLogs=Join-Path $temp 'new-run';$null=[IO.Directory]::CreateDirectory($MigrationLogs);$PreflightCollisionFound=$false
+    $compatibleLayout=$script:certificateLayouts[0]
+    $script:certificateLayouts=@([pscustomobject]@{id=700;name='Certificates';fields=@(@{label='Unrelated';field_type='Text';position=1})})
+    $PreflightHuduLayouts=$null
     . $collisionPhase 6>$null 3>$null
     Assert-Certificate $PreflightCollisionFound 'An existing unrelated Certificates layout passed preflight.'
     $blocked=$false
     try { . $job @assetRun -MigrationLogsPath $MigrationLogs } catch {$blocked=$true}
     Assert-Certificate $blocked 'Standalone asset job reused an unrelated Certificates layout.'
+    # Adopt compatible shared fields, keeping Certificate confidential.
+    $baseline=@($compatibleLayout.fields | Where-Object { $_.label -in $shared.Keys })
+    ($baseline | Where-Object label -eq 'Certificate').field_type='ConfidentialText'
+    $script:certificateLayouts=@([pscustomobject]@{id=700;name='Certificates';fields=$baseline})
+    $PreflightHuduLayouts=$null;$PreflightCollisionFound=$false
+    . $collisionPhase 6>$null 3>$null
+    Assert-Certificate (-not $PreflightCollisionFound) 'Existing compatible solution was rejected by preflight.'
+    $baselineIDs=@($baseline | ForEach-Object id)
+    $adopted=Initialize-HuduCertificateAssetLayout -MigrationLogsPath $MigrationLogs
+    Assert-Certificate (@($adopted.fields | Where-Object { $_.label -in $shared.Keys -and $_.id -in $baselineIDs }).Count -eq $shared.Count -and
+        @($adopted.fields | Where-Object label -eq 'Private Key').Count -eq 1) 'Compatible layout adoption lost shared IDs or failed to add confidential fields.'
+    foreach ($label in @('Certificate','Cert Issued','Enable HTTPS Check')) {
+        $field=$adopted.fields | Where-Object label -eq $label
+        $originalType=$field.field_type; $field.field_type=if ($label -eq 'Certificate') {'Text'} else {'Number'};$PreflightHuduLayouts=$null;$PreflightCollisionFound=$false
+        . $collisionPhase 6>$null 3>$null
+        Assert-Certificate $PreflightCollisionFound "Incompatible '$label' type passed preflight."
+        $blocked=$false;$assetWrites=$script:assetWrites
+        try { $null=Initialize-HuduCertificateAssetLayout -MigrationLogsPath $MigrationLogs } catch {$blocked=$true}
+        Assert-Certificate ($blocked -and $script:assetWrites -eq $assetWrites) "Incompatible '$label' type allowed layout writes."
+        $field.field_type=$originalType
+    }
     $CertificatesAsAssets=$false;$PreflightCollisionFound=$false
     . $collisionPhase 6>$null 3>$null
     Assert-Certificate (-not $PreflightCollisionFound -and $PreflightCertificateTargetLayouts.Count -eq 0) 'Website mode triggered certificate asset layout collision checks.'
+
+    # Oversized inline fields fall back without truncating either original.
+    $large=[pscustomobject]@{id=95;organization='Source';name='large-san-test.invalid';certificate=('LARGE-CERTIFICATE-'+('C'*40000));private_key=('LARGE-PRIVATE-KEY-'+('K'*2000));subject_alternative_name=('SAN'*11000);valid_from='2025-01-02T13:30:00Z';valid_until='2027-01-02T13:30:00Z'}
+    $large | Export-Csv -LiteralPath $csv -NoTypeInformation
+    $script:assetFailFullOnly=$true;$attempts=$script:assetAttempts;$assetCount=$script:certificateAssets.Count
+    . $job @assetRun
+    $fallback=$CertificateMigrationResults[0];$fallbackAsset=$script:certificateAssets[-1]
+    Assert-Certificate ($fallback.AssetStatus -eq 'Imported' -and $fallback.AssetStorage -eq 'RelatedPasswords' -and $fallback.ArchiveStatus -eq 'Imported' -and $fallback.KeyStatus -eq 'Imported') "Rejected inline asset did not preserve material through fallback: asset=$($fallback.AssetStatus), storage=$($fallback.AssetStorage), archive=$($fallback.ArchiveStatus), key=$($fallback.KeyStatus), reason=$($fallback.Reason)."
+    Assert-Certificate ($script:assetAttempts -eq $attempts+2 -and $script:certificateAssets.Count -eq $assetCount+1) 'Fallback did not use exactly one full and one reduced create attempt.'
+    Assert-Certificate (-not (Get-HuduCertificateAssetField $fallbackAsset 'Certificate') -and (Get-HuduCertificateAssetField $fallbackAsset 'Cert Expires') -eq '2027-01-02') 'Reduced asset retained oversized inline material or lost expiration tracking.'
+    Assert-Certificate (($script:keys | Where-Object id -eq $fallback.CertificatePasswordID).value -ceq $large.certificate -and ($script:keys | Where-Object id -eq $fallback.KeyID).value -ceq $large.private_key) 'Fallback truncated or altered certificate/key material.'
+    Assert-Certificate ($fallback.ArchiveLinked -and $fallback.KeyLinked -and @($script:relations | Where-Object { $_.fromType -eq 'Asset' -and $_.from -eq $fallback.AssetID -and $_.to -eq $fallback.KeyID }).Count -eq 1) 'Fallback passwords were not related to the asset.'
+    Assert-Certificate ($fallback.AssetFieldLengths['Certificate'] -eq $large.certificate.Length -and $fallback.AssetFieldLengths['Subject Alternative Name'] -eq $large.subject_alternative_name.Length) 'Safe field-length diagnostics were not saved.'
+    $snapshot=Get-Content -LiteralPath (Join-Path $assetRoot 'Certificates.json') -Raw
+    Assert-Certificate (-not $snapshot.Contains($large.certificate) -and -not $snapshot.Contains($large.private_key)) 'Fallback checkpoint exposed original material.'
+    $writes=$script:writes;$assetWrites=$script:assetWrites;$attempts=$script:assetAttempts
+    . $job @assetRun
+    Assert-Certificate ($script:writes -eq $writes -and $script:assetWrites -eq $assetWrites -and $script:assetAttempts -eq $attempts) 'Successful fallback resume duplicated assets, passwords, links, or retried the rejected full payload.'
+    Assert-Certificate ($CertificateMigrationResults[0].AssetFieldLengths.Certificate -eq $large.certificate.Length) 'Fallback resume lost its safe length diagnostics.'
+    $script:assetReadFailure=$true
+    . $job @assetRun 2>$null
+    $script:assetReadFailure=$false
+    . $job @assetRun
+    Assert-Certificate ($script:writes -eq $writes -and $script:assetWrites -eq $assetWrites -and $CertificateMigrationResults[0].KeyLinked) 'Failed initial inventory lookup lost fallback link checkpoints and duplicated relations.'
+
+    # A failed backup remains actionable and is retried without recreating assets.
+    $large.id=96;$large | Export-Csv -LiteralPath $csv -NoTypeInformation
+    $script:failKey=$true
+    . $job @assetRun
+    Assert-Certificate ($CertificateMigrationResults[0].AssetStatus -eq 'Imported' -and $CertificateMigrationResults[0].ArchiveStatus -eq 'Imported' -and $CertificateMigrationResults[0].KeyStatus -eq 'Failed' -and @(Get-HuduCertificateManualActions $CertificateMigrationResults).Count -eq 1) 'Fallback key failure was not reported independently.'
+    $assetWrites=$script:assetWrites;$script:failKey=$false
+    . $job @assetRun
+    Assert-Certificate ($CertificateMigrationResults[0].KeyLinked -and $script:assetWrites -eq $assetWrites) 'Fallback key retry recreated its asset.'
+    $large.id=97;$large | Export-Csv -LiteralPath $csv -NoTypeInformation
+    $script:failRelation=$true
+    . $job @assetRun
+    Assert-Certificate ($CertificateMigrationResults[0].ArchiveStatus -eq 'Imported' -and -not $CertificateMigrationResults[0].ArchiveLinked -and @(Get-HuduCertificateManualActions $CertificateMigrationResults).Count -eq 1) 'Fallback relation failure was not reported.'
+    $assetWrites=$script:assetWrites;$passwordCount=$script:keys.Count;$script:failRelation=$false
+    . $job @assetRun
+    Assert-Certificate ($CertificateMigrationResults[0].KeyLinked -and $CertificateMigrationResults[0].ArchiveLinked -and $script:assetWrites -eq $assetWrites -and $script:keys.Count -eq $passwordCount) 'Fallback relation retry duplicated material.'
+
+    # Both full and reduced POSTs can commit before returning a server error.
+    $large.id=98;$large | Export-Csv -LiteralPath $csv -NoTypeInformation
+    $script:assetFailFullOnly=$false;$script:assetCommitThenError='Full';$assetCount=$script:certificateAssets.Count;$passwordCount=$script:keys.Count;$attempts=$script:assetAttempts
+    . $job @assetRun
+    Assert-Certificate ($CertificateMigrationResults[0].AssetStorage -eq 'InlineWithArchive' -and $script:certificateAssets.Count -eq $assetCount+1 -and $script:keys.Count -eq $passwordCount+1 -and $script:assetAttempts -eq $attempts+1) 'Post-commit 500 duplicated the capped asset or lost its full original archive.'
+    Assert-Certificate ((Get-HuduCertificateAssetField $script:certificateAssets[-1] 'Certificate').Length -eq 8192 -and
+        (Get-HuduCertificateAssetField $script:certificateAssets[-1] 'Subject Alternative Name').Length -eq 1024 -and
+        (Get-HuduCertificateAssetField $script:certificateAssets[-1] 'Private Key') -ceq $large.private_key) 'Submitted certificate/SAN caps changed key material or exceeded requested limits.'
+    Assert-Certificate (($script:keys | Where-Object id -eq $CertificateMigrationResults[0].CertificatePasswordID).value -ceq $large.certificate -and
+        $CertificateMigrationResults[0].ArchiveLinked -and @(Get-HuduCertificateManualActions $CertificateMigrationResults).Count -eq 0) 'Capped inline certificate did not retain and link its full original.'
+    $writes=$script:writes;$attempts=$script:assetAttempts
+    . $job @assetRun
+    Assert-Certificate ($script:writes -eq $writes -and $script:assetAttempts -eq $attempts) 'Capped inline asset was not recognized on resume.'
+    $large.id=99;$large | Export-Csv -LiteralPath $csv -NoTypeInformation
+    $script:assetFailFullOnly=$true;$script:assetCommitThenError='Minimal';$assetCount=$script:certificateAssets.Count;$attempts=$script:assetAttempts
+    . $job @assetRun
+    Assert-Certificate ($CertificateMigrationResults[0].AssetStorage -eq 'RelatedPasswords' -and $CertificateMigrationResults[0].KeyLinked -and $script:certificateAssets.Count -eq $assetCount+1 -and $script:assetAttempts -eq $attempts+2) 'Reduced asset post-commit 500 caused a duplicate or lost material.'
+    $large.id=100;$large | Export-Csv -LiteralPath $csv -NoTypeInformation
+    $script:assetFailFullOnly=$false;$script:assetCommitThenError='Partial';$assetCount=$script:certificateAssets.Count;$attempts=$script:assetAttempts
+    . $job @assetRun
+    Assert-Certificate ($CertificateMigrationResults[0].AssetStorage -eq 'RelatedPasswords' -and $CertificateMigrationResults[0].KeyLinked -and $script:certificateAssets.Count -eq $assetCount+1 -and $script:assetAttempts -eq $attempts+1) 'Partially committed asset was duplicated or skipped fallback preservation.'
+
+    # An unreadable post-error inventory permits vault backup but no second POST.
+    $large.id=101;$large | Export-Csv -LiteralPath $csv -NoTypeInformation
+    $script:assetFailFullOnly=$true;$script:assetFailRefresh=$true;$attempts=$script:assetAttempts
+    . $job @assetRun 2>$null
+    Assert-Certificate ($script:assetAttempts -eq $attempts+1 -and $CertificateMigrationResults[0].AssetStatus -eq 'Failed' -and $CertificateMigrationResults[0].ArchiveStatus -eq 'Imported' -and $CertificateMigrationResults[0].KeyStatus -eq 'Imported') 'Unverified post-error inventory allowed another asset create or lost vault backups.'
+    $script:assetReadFailure=$false;$script:assetFailRefresh=$false;$passwordCount=$script:keys.Count
+    . $job @assetRun
+    Assert-Certificate ($CertificateMigrationResults[0].KeyLinked -and $script:keys.Count -eq $passwordCount) 'Inventory recovery duplicated previously saved backups.'
+
+    # A successful relation endpoint may return no body. Verify it by reading
+    # relations, and reuse already-created links when checkpoints are missing.
+    function Get-HuduRelations {
+        [CmdletBinding()]param($FromableType,$FromableId,$ToableType,$ToableId)
+        @{relations=@($script:relations | Where-Object { $_.fromType -eq $FromableType -and $_.from -eq $FromableId -and $_.to -eq $ToableId } | ForEach-Object {
+            @{id=$_.id;fromable_type=$FromableType;fromable_id=$_.from;toable_type=$ToableType;toable_id=$_.to}
+        })}
+    }
+    $large.id=102;$large | Export-Csv -LiteralPath $csv -NoTypeInformation
+    $script:relationNoResponse=$true
+    . $job @assetRun
+    Assert-Certificate ($CertificateMigrationResults[0].KeyLinked -and $CertificateMigrationResults[0].ArchiveLinked) 'Empty successful relation response was treated as a failure.'
+    $checkpoint=Join-Path $assetRoot 'Certificates.json'
+    $saved=@(Get-Content -LiteralPath $checkpoint -Raw | ConvertFrom-Json -Depth 10)
+    foreach ($savedRow in $saved | Where-Object ITGID -eq 102) { $savedRow.KeyLinked=$false;$savedRow.ArchiveLinked=$false;$savedRow.KeyLinkedAssetID=0;$savedRow.ArchiveLinkedAssetID=0 }
+    $saved | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $checkpoint
+    $writes=$script:writes
+    . $job @assetRun
+    Assert-Certificate ($script:writes -eq $writes -and $CertificateMigrationResults[0].KeyLinked) 'Previously created relations were duplicated after a checkpoint lost link flags.'
 } finally {
     $resolvedTemp = [IO.Path]::GetFullPath($temp)
     if ($resolvedTemp.StartsWith([IO.Path]::GetFullPath([IO.Path]::GetTempPath()), [StringComparison]::OrdinalIgnoreCase) -and

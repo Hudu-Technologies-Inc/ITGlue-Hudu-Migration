@@ -152,16 +152,21 @@ if ((Get-Variable ImportDomains -ValueOnly -ErrorAction Ignore) -eq $true -and $
     $certificatePreflightVersion -and [version]$certificatePreflightVersion -ge [version]'2.51.0') {
     $PreflightCertificateTargetLayouts = @([pscustomobject]@{SourceType='Certificates';SourceName='Certificates';TargetName='Certificates';SourceId=$null})
     try {
+        if (-not (Get-Command Get-HuduCertificateLayoutUpdate -ErrorAction Ignore)) { . "$PSScriptRoot/../LayoutFields.ps1" }
         $certificateLayoutPath = Join-Path $MigrationLogs 'CertificateAssetLayout.json'
         $certificateSavedLayout = if (Test-Path -LiteralPath $certificateLayoutPath) { @(Get-Content -LiteralPath $certificateLayoutPath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop)[0] } else { $null }
+        if ($certificateSavedLayout -and $certificateSavedLayout.Name -ne 'Certificates') { throw 'The saved Certificates layout mapping has a different name.' }
         $PreflightHuduLayouts = $PreflightHuduLayouts ?? $(Get-HuduAssetLayouts -ErrorAction Stop)
-        $certificateOtherLayouts = @($PreflightHuduLayouts | Where-Object {
-            -not ($certificateSavedLayout -and $certificateSavedLayout.Name -eq 'Certificates' -and
-                [string]$_.id -eq [string]$certificateSavedLayout.ID -and $_.name.Trim() -ieq 'Certificates')
-        })
         if ($certificateSavedLayout -and @($PreflightHuduLayouts | Where-Object { [string]$_.id -eq [string]$certificateSavedLayout.ID -and $_.name.Trim() -ieq 'Certificates' }).Count -ne 1) {
             throw 'The saved Certificates layout is missing or renamed.'
         }
+        $certificateExistingLayouts = @($PreflightHuduLayouts | Where-Object { $_.name.Trim() -ieq 'Certificates' })
+        if ($certificateExistingLayouts.Count -gt 1) { throw 'Multiple Certificates layouts exist.' }
+        foreach ($certificateExistingLayout in $certificateExistingLayouts) {
+            $certificateOwned = $certificateSavedLayout -and $certificateSavedLayout.Name -eq 'Certificates' -and [string]$certificateExistingLayout.id -eq [string]$certificateSavedLayout.ID
+            $null = Get-HuduCertificateLayoutUpdate -Layout $certificateExistingLayout -Owned $certificateOwned
+        }
+        $certificateOtherLayouts = @($PreflightHuduLayouts | Where-Object { $_.name.Trim() -ine 'Certificates' })
         $certificateCollisionCheck = Test-HuduAssetLayoutTargetNameCollision -TargetLayouts $PreflightCertificateTargetLayouts `
             -HuduAssetLayouts $certificateOtherLayouts -HuduBaseUrl $HuduBaseDomain -Detailed
         if (-not $certificateCollisionCheck.Success) {
@@ -170,7 +175,7 @@ if ((Get-Variable ImportDomains -ValueOnly -ErrorAction Ignore) -eq $true -and $
         }
     } catch {
         $PreflightCollisionFound = $true
-        Write-Warning 'Certificate layout ownership could not be verified; resolve its saved layout mapping before migrating.'
+        Write-Warning "Certificate layout compatibility could not be verified: $($_.Exception.Message)"
     }
 }
 
