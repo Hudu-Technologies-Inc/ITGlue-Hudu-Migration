@@ -243,6 +243,7 @@ if ($InitType -eq 'Full') {
 }
 $environmentSettings = Get-Content -LiteralPath $settingsPath -Raw | ConvertFrom-Json -Depth 50
 $settings = Copy-MigrationSettings $environmentSettings
+$CertificatesAsAssets = [bool]$settings.CertificatesAsAssets
 ############################### API Settings ###############################
 # Hudu
 # Get a Hudu API Key from https://yourhududomain.com/admin/api_keys
