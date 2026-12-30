@@ -444,7 +444,11 @@ function Update-HuduCertificateAssetFields {
     }
     if (-not $changed) { return $Asset }
     $errors=@()
-    $updated=Set-HuduAsset -Id $Asset.id -CompanyId $Asset.company_id -ExistingAsset $Asset -Fields @($merged) -ErrorAction Stop -ErrorVariable errors
+    $apiFields=[ordered]@{}
+    foreach ($label in $merged.Keys) {
+        $apiFields[($label -replace ' ', '_').ToLower()]=$merged[$label]
+    }
+    $updated=Set-HuduAsset -Id $Asset.id -CompanyId $Asset.company_id -ExistingAsset $Asset -Fields @($apiFields) -ErrorAction Stop -ErrorVariable errors
     $updated=(Get-HuduCompanyProperty $updated 'asset') ?? $updated
     if ($errors.Count -or [string](Get-HuduCompanyProperty $updated 'id') -ne [string]$Asset.id -or
         [string](Get-HuduCompanyProperty $updated 'company_id') -ne [string]$Asset.company_id -or
@@ -455,7 +459,11 @@ function Update-HuduCertificateAssetFields {
 function New-HuduCertificateAsset {
     param([int]$CompanyID, [int]$LayoutID, [string]$Name, [Collections.IDictionary]$Fields)
     $errors=@()
-    $asset=New-HuduAsset -CompanyId $CompanyID -AssetLayoutId $LayoutID -Name $Name -Fields @($Fields) -ErrorAction Stop -ErrorVariable errors
+    $apiFields=[ordered]@{}
+    foreach ($label in $Fields.Keys) {
+        $apiFields[($label -replace ' ', '_').ToLower()]=$Fields[$label]
+    }
+    $asset=New-HuduAsset -CompanyId $CompanyID -AssetLayoutId $LayoutID -Name $Name -Fields @($apiFields) -ErrorAction Stop -ErrorVariable errors
     $asset=(Get-HuduCompanyProperty $asset 'asset') ?? $asset
     if ($errors.Count -or -not (Get-HuduCompanyProperty $asset 'id') -or
         [string](Get-HuduCompanyProperty $asset 'company_id') -ne [string]$CompanyID -or
