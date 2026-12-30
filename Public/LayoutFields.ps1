@@ -11,17 +11,20 @@ function New-MigrationLayoutFields {
         'Certificates' {
             $position = 0
             foreach ($field in @(
-                @('Certificate Info','RichText'), @('Enable HTTPS Check','CheckBox'), @('Common Name','Text'),
+                @('Certificate Info','RichText'), @('Common Name','Text'),
                 @('Cert Issued','Date'), @('Cert Expires','Date'), @('Issuer','Text'),
                 @('Organization','Text'), @('Country','Text'), @('Subject Alternative Name','Text'),
                 @('Certificate','Password'), @('Serial','Text'), @('Signature Algorithm','Text'),
                 @('Enhanced Key Usage List','Text'), @('Notes','RichText'),
                 @('Private Key','Password'), @('Intermediate Chain','Password'), @('Certificate Signing Request','Password'),
                 @('Host','Text'), @('Subject','Text'), @('Organizational Unit','Text'), @('Certificate Type','Text'),
-                @('Public Key Algorithm','Text'), @('Certificate SHA256','Text'), @('ITGlue ID','Text'), @('Source Fingerprint','Text')
+                @('Public Key Algorithm','Text'), @('Certificate SHA256','Text'), @('ITGlue ID','Text'), @('Source Fingerprint','Text'),
+                @('Enable HTTPS Check','CheckBox')
             )) {
                 $position++
-                @{label=$field[0];field_type=$field[1];position=$position;show_in_list=($field[0] -in @('Cert Expires','Certificate Type','Common Name'));expiration=($field[0] -eq 'Cert Expires')}
+                $definition=@{label=$field[0];field_type=$field[1];position=$position;show_in_list=($field[0] -in @('Cert Expires','Certificate Type','Common Name','Public Key Algorithm','Issuer','Cert Issued','Signature Algorithm','Private Key','Certificate'));expiration=($field[0] -eq 'Cert Expires')}
+                if ($field[0] -eq 'Enable HTTPS Check') { $definition.hint='this field is for use with https://github.com/JohnDuprey/HuduCertificateBot' }
+                $definition
             }
             return
         }
@@ -363,7 +366,8 @@ function Get-HuduCertificateLayoutUpdate {
     if (-not $Owned) {
         # Only adopt the complete shared schema, never an unrelated layout that
         # happens to have the same name. Extra user fields are preserved below.
-        foreach ($field in $expected[0..13]) {
+        $sharedLabels=@('Certificate Info','Enable HTTPS Check','Common Name','Cert Issued','Cert Expires','Issuer','Organization','Country','Subject Alternative Name','Certificate','Serial','Signature Algorithm','Enhanced Key Usage List','Notes')
+        foreach ($field in $expected | Where-Object label -in $sharedLabels) {
             $matches = @($fields | Where-Object label -eq $field.label)
             if ($matches.Count -ne 1 -or ($matches[0].field_type -ine $field.field_type -and -not ($field.field_type -eq 'Password' -and $matches[0].field_type -ieq 'ConfidentialText'))) {
                 throw "Existing Certificates layout is incompatible: '$($field.label)' must be $($field.field_type)."
@@ -385,6 +389,9 @@ function Get-HuduCertificateLayoutUpdate {
         if ($matches.Count) {
             if ($matches[0].label -cne $field.label) { $matches[0].label = $field.label; $changed = $true }
             if ($field.expiration -and (Get-HuduCompanyProperty $matches[0] 'expiration') -notin @($true,'true')) { $matches[0].expiration = $true; $changed = $true }
+            if ($field.label -in @('Public Key Algorithm','Issuer','Cert Issued','Signature Algorithm','Private Key','Certificate') -and
+                (Get-HuduCompanyProperty $matches[0] 'show_in_list') -notin @($true,'true')) { $matches[0].show_in_list=$true; $changed=$true }
+            if ($field.label -eq 'Enable HTTPS Check' -and (Get-HuduCompanyProperty $matches[0] 'hint') -cne $field.hint) { $matches[0].hint=$field.hint; $changed=$true }
         } else {
             $position++
             $field.position = $position
@@ -392,5 +399,8 @@ function Get-HuduCertificateLayoutUpdate {
             $changed = $true
         }
     }
+    $httpsField=$fields | Where-Object label -eq 'Enable HTTPS Check'
+    $lastPosition=1+[int](($fields | Where-Object label -ne 'Enable HTTPS Check' | ForEach-Object { [int](Get-HuduCompanyProperty $_ 'position') } | Measure-Object -Maximum).Maximum)
+    if ([int]$httpsField.position -ne $lastPosition) { $httpsField.position=$lastPosition; $changed=$true }
     [pscustomobject]@{Fields=$fields;Changed=$changed}
 }

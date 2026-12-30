@@ -173,11 +173,13 @@ function Save-HuduCertificateResults {
 
 function Save-HuduCertificatePassword {
     [CmdletBinding()]
-    param([int]$CompanyID, [string]$Name, [string]$Value, [string]$Marker, [string]$Identity)
+    param([int]$CompanyID, [string]$Name, [string]$Value, [string]$Marker, [string]$Identity, [int]$AssetID=0)
     # Check the actual value as well as ownership. A key can change without
     # changing the certificate fingerprint used by older ownership markers.
     $valueHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($Value)))
-    foreach ($candidateName in @($Name, "$Name [$($Identity.Substring(0,12))]", "$Name [$($Identity.Substring(0,12))-$($valueHash.Substring(0,12))]")) {
+    $candidateNames=@($Name, "$Name [$($Identity.Substring(0,12))]", "$Name [$($Identity.Substring(0,12))-$($valueHash.Substring(0,12))]")
+    if ($AssetID) { $candidateNames += "$Name [$($valueHash.Substring(0,12))-asset-$AssetID]" }
+    foreach ($candidateName in $candidateNames) {
         $readErrors = @()
         $passwords = @(Get-HuduPasswords -CompanyId $CompanyID -Name $candidateName -ErrorAction Stop -ErrorVariable readErrors | ForEach-Object {
             (Get-HuduCompanyProperty $_ 'asset_passwords') ?? (Get-HuduCompanyProperty $_ 'asset_password') ?? $_
@@ -190,7 +192,7 @@ function Save-HuduCertificatePassword {
             if ($owned.Count -eq 1) {
                 $password = $owned[0]
                 $savedValue = (Get-HuduCompanyProperty $password 'password') ?? (Get-HuduCompanyProperty $password 'value')
-                if ($null -eq $savedValue) {
+                if ($null -eq $savedValue -or $AssetID) {
                     $password = Get-HuduPasswords -Id $password.id -ErrorAction Stop -ErrorVariable readErrors
                     $password = (Get-HuduCompanyProperty $password 'asset_password') ?? $password
                     if ($readErrors.Count -or [string](Get-HuduCompanyProperty $password 'id') -ne [string]$owned[0].id -or
@@ -198,12 +200,19 @@ function Save-HuduCertificatePassword {
                     $savedValue = (Get-HuduCompanyProperty $password 'password') ?? (Get-HuduCompanyProperty $password 'value')
                 }
                 if ($null -eq $savedValue) { throw 'Password value could not be verified.' }
-                if ([string]$savedValue -ceq $Value) { return $password }
+                if ([string]$savedValue -ceq $Value) {
+                    $parentID=Get-HuduCompanyProperty $password 'passwordable_id'
+                    $parentType=Get-HuduCompanyProperty $password 'passwordable_type'
+                    # An owned password attached to another asset stays there.
+                    if ($AssetID -and ($parentID -or $parentType) -and ($parentType -ine 'Asset' -or [string]$parentID -ne [string]$AssetID)) { continue }
+                    return $password
+                }
             }
             continue
         }
         $writeErrors = @()
-        $password = New-HuduPassword -CompanyId $CompanyID -Name $candidateName -Password $Value -Description $Marker -InPortal $false -ErrorAction Stop -ErrorVariable writeErrors
+        $parentFields=if ($AssetID) { @{PasswordableType='Asset';PasswordableId=$AssetID} } else { @{} }
+        $password = New-HuduPassword -CompanyId $CompanyID -Name $candidateName -Password $Value -Description $Marker -InPortal $false @parentFields -ErrorAction Stop -ErrorVariable writeErrors
         $password = (Get-HuduCompanyProperty $password 'asset_password') ?? $password
         if ($writeErrors.Count -or -not (Get-HuduCompanyProperty $password 'id')) { throw 'No password returned.' }
         return $password
@@ -217,13 +226,13 @@ function Get-HuduCertificateManualActions {
         $isAsset=(Get-HuduCompanyProperty $result 'Mode') -eq 'Asset'
         $targetID=if ($isAsset) { $result.AssetID } else { $result.HuduID }
         $storage=Get-HuduCompanyProperty $result 'AssetStorage'
-        $needsLinks=-not $isAsset -or $storage -in @('RelatedPasswords','InlineWithArchive')
+        $needsLinks=-not $isAsset -or $storage -in @('RelatedPasswords','InlineWithArchive','InlineWithKey')
         $needsReview = $result.Status -in @('Review','Failed') -or $result.KeyStatus -eq 'Failed' -or
             (Get-HuduCompanyProperty $result 'AssetStatus') -eq 'Failed' -or
             (Get-HuduCompanyProperty $result 'ArchiveStatus') -eq 'Failed' -or
             (Get-HuduCompanyProperty $result 'WebsiteStatus') -eq 'Failed' -or
             ($needsLinks -and $targetID -gt 0 -and (
-                ($storage -ne 'InlineWithArchive' -and $result.KeyStatus -eq 'Imported' -and -not (Get-HuduCompanyProperty $result 'KeyLinked')) -or
+                (($storage -ne 'InlineWithArchive' -or $result.KeyID -gt 0) -and $result.KeyStatus -eq 'Imported' -and -not (Get-HuduCompanyProperty $result 'KeyLinked')) -or
                 ((Get-HuduCompanyProperty $result 'ArchiveStatus') -eq 'Imported' -and -not (Get-HuduCompanyProperty $result 'ArchiveLinked'))
             ))
         if (-not $needsReview) { continue }
@@ -254,7 +263,7 @@ function Initialize-HuduCertificateAssetLayout {
     } else {
         $errors = @()
         $layout = New-HuduAssetLayout -Name 'Certificates' -Icon 'fas fa-certificate' -Color '#6136ff' -IconColor '#ffffff' `
-            -Fields @(New-MigrationLayoutFields -LayoutType Certificates) -ErrorAction Stop -ErrorVariable errors
+            -Fields @(New-MigrationLayoutFields -LayoutType Certificates) -IncludePasswords $true -ErrorAction Stop -ErrorVariable errors
         $layout = (Get-HuduCompanyProperty $layout 'asset_layout') ?? $layout
         if ($errors.Count -or -not (Get-HuduCompanyProperty $layout 'id')) { throw 'Hudu returned no certificate asset layout.' }
         Save-HuduCertificateResults -Results @([pscustomobject]@{ID=$layout.id;Name='Certificates'}) -Path $path
@@ -267,13 +276,14 @@ function Initialize-HuduCertificateAssetLayout {
     if ($errors.Count -or -not $layout -or [string](Get-HuduCompanyProperty $layout 'id') -ne [string]$layoutID -or
         ([string](Get-HuduCompanyProperty $layout 'name')).Trim() -ine 'Certificates') { throw 'Could not verify certificate layout fields.' }
     $update = Get-HuduCertificateLayoutUpdate -Layout $layout -Owned ([bool]$saved)
-    if ($update.Changed) {
-        $null = Set-HuduAssetLayout -Id $layoutID -Fields $update.Fields -ErrorAction Stop -ErrorVariable errors
+    if ($update.Changed -or (Get-HuduCompanyProperty $layout 'include_passwords') -notin @($true,'true')) {
+        $null = Set-HuduAssetLayout -Id $layoutID -Fields $update.Fields -IncludePasswords $true -ErrorAction Stop -ErrorVariable errors
         if ($errors.Count) { throw 'Could not extend the Certificates layout.' }
         $layout = Get-HuduAssetLayouts -LayoutId $layoutID -ErrorAction Stop -ErrorVariable errors
         $layout = (Get-HuduCompanyProperty $layout 'asset_layout') ?? $layout
         if ($errors.Count -or [string](Get-HuduCompanyProperty $layout 'id') -ne [string]$layoutID -or
             ([string](Get-HuduCompanyProperty $layout 'name')).Trim() -ine 'Certificates' -or
+            (Get-HuduCompanyProperty $layout 'include_passwords') -notin @($true,'true') -or
             (Get-HuduCertificateLayoutUpdate -Layout $layout -Owned $true).Changed) { throw 'Could not verify the updated Certificates layout.' }
     }
     Save-HuduCertificateResults -Results @([pscustomobject]@{ID=$layoutID;Name='Certificates'}) -Path $path
@@ -322,9 +332,9 @@ function Find-HuduCertificateAsset {
 
 function ConvertTo-HuduCertificateAssetText {
     param([string]$Label, [string]$Value)
-    if ($Label -eq 'Private Key') { return $Value }
     $limit=if ($Label -in @('Subject Alternative Name','Subject Alternative Names')) {1024} else {8192}
     if ($Value.Length -gt $limit) {
+        if ($Label -in @('Certificate','Private Key','Intermediate Chain','Certificate Signing Request')) { return '' }
         if ([char]::IsHighSurrogate($Value[$limit-1])) { $limit-- }
         return $Value.Substring(0,$limit)
     }
@@ -337,9 +347,9 @@ function Test-HuduCertificateInlineMaterial {
         $value=[string](Get-HuduCertificateAssetField $Asset $pair[0])
         $original=[string]$Material.($pair[1])
         if ($value -ceq $original -or $value -ceq (ConvertTo-HuduCertificateAssetText -Label $pair[0] -Value $original)) { continue }
-        # Recognize previews saved under the previous cap without duplicating
-        # their keys or rewriting already-created assets on resume.
-        if ($pair[0] -ne 'Private Key' -and $value.Length -eq 16000 -and $original.StartsWith($value,[StringComparison]::Ordinal)) { continue }
+        # Recognize legacy previews so their originals can be attached before
+        # clearing the incomplete field, without creating a duplicate asset.
+        if ($value.Length -in @(8192,16000) -and $original.Length -gt $value.Length -and $original.StartsWith($value,[StringComparison]::Ordinal)) { continue }
         return $false
     }
     return $true
@@ -361,13 +371,16 @@ function Get-HuduCertificateAssetFields {
     $fields['Certificate Info']='<dl>' + (@(foreach ($label in @('Common Name','Issuer','Cert Issued','Cert Expires','Certificate Type','ITGlue ID')) {
         if ($fields[$label]) { '<dt>' + $label + '</dt><dd>' + [net.webutility]::HtmlEncode([string]$fields[$label]) + '</dd>' }
     }) -join '') + '</dl>'
+    if (@('Certificate','Private Key','Intermediate Chain','Certificate Signing Request' | Where-Object { ([string]$fields[$_]).Length -gt 8192 }).Count) {
+        $fields['Notes'] += '<p>Oversized cryptographic fields are omitted from the asset. See its passwords for the complete originals.</p>'
+    }
     return $fields
 }
 
 # Only backfill missing public fields on a positively identified inline asset.
 # Retain all existing custom values, including user notes and checked flags.
 function Update-HuduCertificateAssetFields {
-    param($Asset, [Collections.IDictionary]$Fields)
+    param($Asset, [Collections.IDictionary]$Fields, [string[]]$ClearFields=@())
     $merged=[ordered]@{}
     foreach ($field in @((Get-HuduCompanyProperty $Asset 'fields') ?? (Get-HuduCompanyProperty $Asset 'custom_fields'))) {
         $label=Get-HuduCompanyProperty $field 'label'
@@ -376,6 +389,9 @@ function Update-HuduCertificateAssetFields {
         else { foreach ($property in $field.PSObject.Properties) { $merged[$property.Name]=$property.Value } }
     }
     $changed=$false
+    foreach ($label in $ClearFields) {
+        if ($merged.Contains($label) -and $merged[$label]) { $merged[$label]=''; $changed=$true }
+    }
     foreach ($label in $Fields.Keys) {
         if ($label -in @('Certificate','Private Key','Intermediate Chain','Certificate Signing Request')) { continue }
         $empty = -not $merged.Contains($label) -or $null -eq $merged[$label] -or ($merged[$label] -is [string] -and $merged[$label].Length -eq 0)
@@ -430,6 +446,36 @@ function Confirm-HuduCertificateRelation {
     return $false
 }
 
+function Confirm-HuduCertificatePasswordAsset {
+    param($Password, [int]$CompanyID, [int]$AssetID)
+    $passwordID=[int]$Password.id
+    $read={
+        $errors=@()
+        $current=Get-HuduPasswords -Id $passwordID -ErrorAction Stop -ErrorVariable errors
+        $current=(Get-HuduCompanyProperty $current 'asset_password') ?? $current
+        if ($errors.Count -or [string](Get-HuduCompanyProperty $current 'id') -ne [string]$passwordID -or
+            [string](Get-HuduCompanyProperty $current 'company_id') -ne [string]$CompanyID) { throw 'Could not verify the saved password.' }
+        return $current
+    }
+    $attached={ param($Current)
+        [string](Get-HuduCompanyProperty $Current 'company_id') -eq [string]$CompanyID -and
+        (Get-HuduCompanyProperty $Current 'passwordable_type') -ieq 'Asset' -and
+        [string](Get-HuduCompanyProperty $Current 'passwordable_id') -eq [string]$AssetID
+    }
+    if (& $attached $Password) { return $true }
+    $current=& $read
+    if (& $attached $current) { return $true }
+    if ((Get-HuduCompanyProperty $current 'passwordable_id') -or (Get-HuduCompanyProperty $current 'passwordable_type')) { throw 'Password is already attached to another record.' }
+    try {
+        $errors=@()
+        $updated=Set-HuduPassword -Id $passwordID -PasswordableType Asset -PasswordableId $AssetID -ErrorAction Stop -ErrorVariable errors
+        $updated=(Get-HuduCompanyProperty $updated 'asset_password') ?? $updated
+        if (-not $errors.Count -and [string](Get-HuduCompanyProperty $updated 'id') -eq [string]$passwordID -and (& $attached $updated)) { return $true }
+    } catch { }
+    # Attachment updates can succeed with no body or a lost response.
+    return (& $attached (& $read))
+}
+
 function Get-HuduCertificateWebsites {
     $errors=@()
     $websites=@(Get-HuduWebsites -ErrorAction Stop -ErrorVariable errors | ForEach-Object {
@@ -462,20 +508,20 @@ function Set-HuduCertificateWebsiteResult {
 }
 
 function Save-HuduCertificateAssetFallback {
-    param($Plan, $Material, [object[]]$Previous, [object[]]$State, [string]$Checkpoint, [switch]$ArchiveOnly)
-    $Plan.AssetStorage=if ($ArchiveOnly) {'InlineWithArchive'} else {'RelatedPasswords'}
-    $Plan.ArchiveStatus=if ([string]::IsNullOrWhiteSpace($Material.Archive)) {'None'} else {'Pending'}
-    if (-not $ArchiveOnly) { $Plan.KeyStatus=if ($Plan.HasPrivateKey) {'Pending'} else {'None'} }
-    $Plan.Reason += $(if ($ArchiveOnly) {' Certificate asset text was capped; the complete original is preserved in a related certificate password.'} else {' Inline asset submission failed or its original material could not be verified; full material is preserved in related company passwords.'})
+    param($Plan, $Material, [object[]]$State, [string]$Checkpoint, [switch]$Inline, [bool]$ArchiveRequired=$true, [bool]$KeyRequired=$true)
+    $Plan.AssetStorage=if (-not $Inline) {'RelatedPasswords'} elseif ($ArchiveRequired) {'InlineWithArchive'} else {'InlineWithKey'}
+    $Plan.ArchiveStatus=if (-not $ArchiveRequired) {'NotNeeded'} elseif ([string]::IsNullOrWhiteSpace($Material.Archive)) {'None'} else {'Pending'}
+    if ($KeyRequired) { $Plan.KeyStatus=if ($Plan.HasPrivateKey) {'Pending'} else {'None'} }
+    $Plan.Reason += $(if ($Inline) {' Oversized cryptographic fields are omitted; complete originals are preserved in the asset passwords.'} else {' Inline asset submission failed or its original material could not be verified; full material is preserved in asset passwords.'})
     foreach ($part in @(
         @{Suffix='certificate';Value=$Material.Archive;Status='ArchiveStatus';ID='CertificatePasswordID';Flag='ArchiveLinked';Target='ArchiveLinkedAssetID';Identity=$Plan.ArchiveFingerprint;Marker="[ITGlue SSL archive $($Plan.ITGID); SHA256 $($Plan.ArchiveFingerprint)]"}
         @{Suffix='private key';Value=$Material.PrivateKey;Status='KeyStatus';ID='KeyID';Flag='KeyLinked';Target='KeyLinkedAssetID';Identity=$Plan.Fingerprint;Marker="[ITGlue SSL $($Plan.ITGID); SHA256 $($Plan.Fingerprint)]"}
     )) {
-        if ($ArchiveOnly -and $part.Status -eq 'KeyStatus') { continue }
+        if (($part.Status -eq 'KeyStatus' -and -not $KeyRequired) -or ($part.Status -eq 'ArchiveStatus' -and -not $ArchiveRequired)) { continue }
         if ($Plan.($part.Status) -ne 'Pending') { continue }
         try {
             $password=Save-HuduCertificatePassword -CompanyID $Plan.CompanyID -Name "ITGlue SSL $($Plan.ITGID) - $($Plan.Name) - $($part.Suffix)" `
-                -Value $part.Value -Marker $part.Marker -Identity $part.Identity
+                -Value $part.Value -Marker $part.Marker -Identity $part.Identity -AssetID $Plan.AssetID
             if ($Plan.($part.ID) -ne [int]$password.id) { $Plan.($part.Target)=0; $Plan.($part.Flag)=$false }
             $Plan.($part.ID)=[int]$password.id
             $Plan.($part.Status)='Imported'
@@ -484,20 +530,12 @@ function Save-HuduCertificateAssetFallback {
             $Plan.Reason += " The $($part.Suffix) password could not be saved; retry the job."
         }
         Save-HuduCertificateResults -Results $State -Path $Checkpoint
-        foreach ($prior in $Previous) {
-            if ((Get-HuduCompanyProperty $prior $part.ID) -eq $Plan.($part.ID) -and (Get-HuduCompanyProperty $prior $part.Target)) {
-                $Plan.($part.Target)=[int](Get-HuduCompanyProperty $prior $part.Target)
-            }
-        }
         if ($Plan.($part.Status) -ne 'Imported' -or -not $Plan.AssetID) { continue }
-        $Plan.($part.Flag)=$Plan.($part.Target) -eq $Plan.AssetID
-        if (-not $Plan.($part.Flag)) {
-            try {
-                if (-not (Confirm-HuduCertificateRelation -FromType Asset -FromID $Plan.AssetID -PasswordID $Plan.($part.ID))) { throw 'Certificate asset relation could not be verified.' }
-                $Plan.($part.Flag)=$true
-                $Plan.($part.Target)=$Plan.AssetID
-            } catch { $Plan.Reason += ' A saved password could not be linked to the asset; retry the job.' }
-        }
+        $Plan.($part.Flag)=$false; $Plan.($part.Target)=0
+        try {
+            if (-not (Confirm-HuduCertificatePasswordAsset -Password $password -CompanyID $Plan.CompanyID -AssetID $Plan.AssetID)) { throw 'Password attachment could not be verified.' }
+            $Plan.($part.Flag)=$true; $Plan.($part.Target)=$Plan.AssetID
+        } catch { $Plan.Reason += ' A saved password could not be attached to the asset; retry the job.' }
         Save-HuduCertificateResults -Results $State -Path $Checkpoint
     }
 }
@@ -526,10 +564,7 @@ function Sync-HuduCertificateAssets {
             foreach ($label in @($fields.Keys)) {
                 if ($fields[$label] -is [bool]) { continue }
                 $fields[$label]=ConvertTo-HuduCertificateAssetText -Label $label -Value $fields[$label]
-            }
-            if ($asset -and -not $fallback) {
-                $asset=Update-HuduCertificateAssetFields -Asset $asset -Fields $fields
-                $byCompany[$companyID]=@($byCompany[$companyID] | Where-Object id -ne $asset.id) + @($asset)
+                if ($label -in @('Certificate','Private Key','Intermediate Chain','Certificate Signing Request') -and -not $fields[$label]) { $fields.Remove($label) }
             }
             if (-not $asset) {
                 $name="$($plan.Name) [ITGlue $($plan.ITGID)]"
@@ -537,11 +572,12 @@ function Sync-HuduCertificateAssets {
                 if (@($byCompany[$companyID] | Where-Object name -eq $name).Count) { throw 'Certificate asset name conflict.' }
                 $originalFields=Get-HuduCertificateAssetFields -Plan $plan -Material $material
                 $plan.AssetFieldLengths=@{}; $plan.AssetCappedFields=@{}
-                foreach ($label in @($fields.Keys)) {
-                    if ($fields[$label] -is [bool]) { continue }
+                foreach ($label in @($originalFields.Keys)) {
+                    if ($originalFields[$label] -is [bool]) { continue }
                     $value=[string]$originalFields[$label]
                     $plan.AssetFieldLengths[$label]=$value.Length
-                    if ($fields[$label].Length -lt $value.Length) { $plan.AssetCappedFields[$label]=$fields[$label].Length }
+                    $submittedLength=if ($fields.Contains($label)) { ([string]$fields[$label]).Length } else {0}
+                    if ($submittedLength -lt $value.Length) { $plan.AssetCappedFields[$label]=$submittedLength }
                 }
                 $inventoryVerified=$true
                 try {
@@ -561,7 +597,7 @@ function Sync-HuduCertificateAssets {
                 if ($fallback -and -not $asset -and $inventoryVerified) {
                     $minimal=[ordered]@{
                         'ITGlue ID'=$plan.ITGID; 'Source Fingerprint'=$plan.ArchiveFingerprint; 'Certificate SHA256'=$plan.Fingerprint
-                        'Notes'='<p>See related certificate/key passwords for the full material and SAN list; inline asset submission failed.</p>'
+                        'Notes'='<p>See this asset''s passwords for the full certificate/key material; inline asset submission failed.</p>'
                         'Enable HTTPS Check'=$false
                     }
                     foreach ($dateField in @('Cert Issued','Cert Expires')) { if ($fields.Contains($dateField)) { $minimal[$dateField]=$fields[$dateField] } }
@@ -580,14 +616,31 @@ function Sync-HuduCertificateAssets {
             else { $plan.AssetStatus='Failed'; $plan.Reason += ' A certificate asset could not be created or verified; retry the job.' }
             Save-HuduCertificateResults -Results $State -Path $Checkpoint
             if ($fallback) {
-                Save-HuduCertificateAssetFallback -Plan $plan -Material $material -Previous $prior -State $State -Checkpoint $Checkpoint
+                Save-HuduCertificateAssetFallback -Plan $plan -Material $material -State $State -Checkpoint $Checkpoint
             } else {
                 if ($plan.HasPrivateKey) { $plan.KeyStatus='Imported' }
                 $needsArchive=@(@(@('Certificate','Certificate'),@('Intermediate Chain','Chain'),@('Certificate Signing Request','CSR')) | Where-Object {
                     [string]$material.($_[1]) -cne (ConvertTo-HuduCertificateAssetText -Label $_[0] -Value $material.($_[1])) -and
                     [string](Get-HuduCertificateAssetField $asset $_[0]) -cne [string]$material.($_[1])
                 }).Count -gt 0
-                if ($needsArchive) { Save-HuduCertificateAssetFallback -Plan $plan -Material $material -Previous $prior -State $State -Checkpoint $Checkpoint -ArchiveOnly }
+                $needsKeyPassword=$plan.HasPrivateKey -and [string](Get-HuduCertificateAssetField $asset 'Private Key') -cne [string]$material.PrivateKey
+                if ($needsArchive -or $needsKeyPassword) {
+                    Save-HuduCertificateAssetFallback -Plan $plan -Material $material -State $State -Checkpoint $Checkpoint -Inline -ArchiveRequired:$needsArchive -KeyRequired:$needsKeyPassword
+                }
+                # Replace legacy incomplete previews only after their originals
+                # have been saved and attached. Complete fields stay intact.
+                $legacyFields=@(); $clearFields=@(foreach ($pair in @(@('Certificate','Certificate'),@('Private Key','PrivateKey'),@('Intermediate Chain','Chain'),@('Certificate Signing Request','CSR'))) {
+                    $value=[string](Get-HuduCertificateAssetField $asset $pair[0]); $original=[string]$material.($pair[1])
+                    $backedUp=if ($pair[0] -eq 'Private Key') { $plan.KeyStatus -eq 'Imported' -and $plan.KeyLinked } else { $plan.ArchiveStatus -eq 'Imported' -and $plan.ArchiveLinked }
+                    if ($value.Length -in @(8192,16000) -and $value.Length -lt $original.Length -and $original.StartsWith($value,[StringComparison]::Ordinal)) {
+                        $legacyFields += $pair[0]
+                        if ($backedUp) { $pair[0] }
+                    }
+                })
+                if ($clearFields.Count -eq $legacyFields.Count) {
+                    $asset=Update-HuduCertificateAssetFields -Asset $asset -Fields $fields -ClearFields $clearFields
+                    $byCompany[$companyID]=@($byCompany[$companyID] | Where-Object id -ne $asset.id) + @($asset)
+                }
             }
             $plan.Status=if ($asset -or $plan.ArchiveStatus -eq 'Imported' -or $plan.KeyStatus -eq 'Imported') {'Imported'} else {'Failed'}
         } catch {
