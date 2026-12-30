@@ -11,7 +11,7 @@ param(
     [switch]$PlanOnly
 )
 
-if (-not (Get-Command Get-HuduCompanyProperty -ErrorAction Ignore)) { . "$PSScriptRoot/../CompanyMatching.ps1" }
+if (-not (Get-Command Get-HuduCertificateCompanyMatches -ListImported -ErrorAction Ignore)) { . "$PSScriptRoot/../CompanyMatching.ps1" }
 
 function ConvertTo-HuduCertificateAddress {
     param([string]$Value)

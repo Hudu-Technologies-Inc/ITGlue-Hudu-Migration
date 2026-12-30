@@ -161,6 +161,8 @@ function New-HuduRelation {
     if ($script:relationCommitThenError) { $script:relationCommitThenError=$false; throw 'Simulated lost relation response after commit.' }
     if (-not $script:relationNoResponse) { $relation }
 }
+$websiteCreateMock=(Get-Command New-HuduWebsite).ScriptBlock
+$websiteUpdateMock=(Get-Command Set-HuduWebsite).ScriptBlock
 $temp = Join-Path ([IO.Path]::GetTempPath()) "CertificateTests-$([guid]::NewGuid())"
 $null = [IO.Directory]::CreateDirectory($temp)
 try {
@@ -201,6 +203,24 @@ try {
     Assert-Certificate ($script:writes -eq $writes) 'Resume duplicated a website, key or relation.'
     $snapshot = Get-Content (Join-Path $temp 'Certificates.json') -Raw
     Assert-Certificate ($snapshot -notmatch 'BEGIN (CERTIFICATE|PRIVATE KEY)' -and -not $snapshot.Contains($server.private_key)) 'Checkpoint contains PEM material.'
+
+    # Rotating only the key must retain the old password and migrate each new
+    # value, even when the list endpoint omits password bodies.
+    $originalKeyID=$CertificateMigrationResults[0].KeyID
+    $previousKeyID=$originalKeyID
+    $rotated=$server.PSObject.Copy();$script:passwordListOmitsValue=$true
+    foreach ($keyValue in @('ROTATED-KEY-ONE','ROTATED-KEY-TWO')) {
+        $rotated.private_key=$keyValue;$rotated | Export-Csv -LiteralPath $csv -NoTypeInformation
+        . $job @run
+        $newKeyID=$CertificateMigrationResults[0].KeyID
+        Assert-Certificate ($newKeyID -ne $previousKeyID -and ($script:keys | Where-Object id -eq $newKeyID).value -ceq $keyValue -and
+            ($script:keys | Where-Object id -eq $originalKeyID).value -ceq $server.private_key -and $CertificateMigrationResults[0].KeyLinked -and $script:sites.Count -eq 1) 'A changed private key reused old material or lost its relation.'
+        $writes=$script:writes
+        . $job @run
+        Assert-Certificate ($script:writes -eq $writes -and $CertificateMigrationResults[0].KeyID -eq $newKeyID) 'Rotated-key resume created another password or relation.'
+        $previousKeyID=$newKeyID
+    }
+    $script:passwordListOmitsValue=$false
 
     # Same URL, different source certificate must preserve the first import.
     $conflict = New-CertificateFixture -ID 3
@@ -579,6 +599,40 @@ try {
     . $collisionPhase 6>$null 3>$null
     Assert-Certificate (-not $PreflightCollisionFound -and $PreflightCertificateTargetLayouts.Count -eq 0) 'Website mode triggered certificate asset layout collision checks.'
 
+    # No certificate work means no reserved layout and no layout API calls.
+    $CertificatesAsAssets=$true
+    $preflightRow=@(Import-Csv -LiteralPath $csv)[0]
+    foreach ($noWork in @('MissingCsv','OutOfScope','NoMaterial','InvalidID','DuplicateID','UnmappedCompany')) {
+        $ITGlueExportPath=$temp;$MatchedCompanies=$mapping
+        switch ($noWork) {
+            MissingCsv { $ITGlueExportPath=Join-Path $temp 'absent-export' }
+            OutOfScope { $outside | Export-Csv -LiteralPath $csv -NoTypeInformation }
+            NoMaterial { [pscustomobject]@{id=500;organization='Source';certificate='';private_key=''} | Export-Csv -LiteralPath $csv -NoTypeInformation }
+            InvalidID { [pscustomobject]@{id='invalid';organization='Source';certificate='CERT'} | Export-Csv -LiteralPath $csv -NoTypeInformation }
+            DuplicateID { @($preflightRow,$preflightRow) | Export-Csv -LiteralPath $csv -NoTypeInformation }
+            UnmappedCompany { $MatchedCompanies=@([pscustomobject]@{CompanyName='Source';HuduID=''}) }
+        }
+        $PreflightHuduLayouts=$null;$PreflightCollisionFound=$false;$reads=$script:assetReads
+        . $collisionPhase 6>$null 3>$null
+        Assert-Certificate (-not $PreflightCollisionFound -and $PreflightCertificateTargetLayouts.Count -eq 0 -and $script:assetReads -eq $reads) "No-work case reserved or checked the certificate layout: $noWork."
+        $preflightRow | Export-Csv -LiteralPath $csv -NoTypeInformation
+    }
+    $MatchedCompanies=@([pscustomobject]@{CompanyName='Source';HuduID=''})
+    Assert-Certificate (Test-HuduCertificateWorkPlanned -CsvPath $csv -CompanyMappings $MatchedCompanies -IncludeUnmappedCompanies $true) 'Planned company imports were excluded from certificate preflight.'
+    $MatchedCompanies=$mapping
+
+    # The first collision pass has no scope/export dependency. The deferred
+    # certificate pass reuses the planned targets after scope is available.
+    & {
+        $ImportFlexibleAssetLayouts=$false;$ImportConfigurations=$false;$ImportLocations=$false;$ImportContacts=$false;$ResumeFound=$false
+        $PreflightFlexibleTargetLayouts=@();$PreflightConfigurationTargetLayouts=@();$PreflightOutlierTargetLayouts=@();$PreflightCollisionFound=$false
+        $reads=$script:assetReads
+        . "$repoRoot/Public/Jobs/Check-LayoutCollisions.ps1"
+        Assert-Certificate ($PreflightCertificateTargetLayouts.Count -eq 0 -and $script:assetReads -eq $reads) 'Initial layout pass reserved certificate work before company scope was selected.'
+        . "$repoRoot/Public/Jobs/Check-LayoutCollisions.ps1" -CertificatesOnly
+        Assert-Certificate ($PreflightCertificateTargetLayouts.Count -eq 1 -and -not $PreflightCollisionFound) 'Deferred collision pass failed to reserve planned certificate work.'
+    }
+
     # Oversized inline fields fall back without truncating either original.
     $large=[pscustomobject]@{id=95;organization='Source';name='large-san-test.invalid';certificate=('LARGE-CERTIFICATE-'+('C'*40000));private_key=('LARGE-PRIVATE-KEY-'+('K'*2000));subject_alternative_name=('SAN'*11000);valid_from='2025-01-02T13:30:00Z';valid_until='2027-01-02T13:30:00Z'}
     $large | Export-Csv -LiteralPath $csv -NoTypeInformation
@@ -669,6 +723,55 @@ try {
     $writes=$script:writes
     . $job @assetRun
     Assert-Certificate ($script:writes -eq $writes -and $CertificateMigrationResults[0].KeyLinked) 'Previously created relations were duplicated after a checkpoint lost link flags.'
+
+    # A key rotation on an existing asset must not inherit the old key's link.
+    $oldKeyID=$CertificateMigrationResults[0].KeyID;$assetCount=$script:certificateAssets.Count
+    $large.private_key='ROTATED-ASSET-KEY';$large | Export-Csv -LiteralPath $csv -NoTypeInformation
+    . $job @assetRun
+    $newKeyID=$CertificateMigrationResults[0].KeyID;$assetID=$CertificateMigrationResults[0].AssetID
+    Assert-Certificate ($newKeyID -ne $oldKeyID -and $script:certificateAssets.Count -eq $assetCount -and $CertificateMigrationResults[0].KeyLinked -and
+        ($script:keys | Where-Object id -eq $newKeyID).value -ceq $large.private_key -and @($script:relations | Where-Object { $_.fromType -eq 'Asset' -and $_.from -eq $assetID -and $_.to -eq $newKeyID }).Count -eq 1) 'Asset key rotation lost the new key or inherited an unrelated link checkpoint.'
+
+    # Reconcile website POSTs that commit before the response fails, including
+    # a partial native save and an unreadable refresh that prohibits writes.
+    Set-Item Function:New-HuduWebsite $websiteCreateMock
+    Set-Item Function:Set-HuduWebsite $websiteUpdateMock
+    $websiteRecoveryRoot=Join-Path $temp 'website-recovery'
+    $websiteRun=@{}+$run;$websiteRun.MigrationLogsPath=$websiteRecoveryRoot
+    $recovery=$server.PSObject.Copy()
+    foreach ($case in @('Full','Partial','Unreadable')) {
+        $recovery.id=[string](110+@('Full','Partial','Unreadable').IndexOf($case))
+        $recovery | Export-Csv -LiteralPath $csv -NoTypeInformation
+        $script:websiteCommitThenError=if ($case -eq 'Partial') {'Partial'} else {'Full'}
+        $script:websiteFailRefresh=$case -eq 'Unreadable';$siteCount=$script:sites.Count;$attempts=$script:websiteAttempts
+        . $job @websiteRun 2>$null
+        Assert-Certificate ($script:sites.Count -eq $siteCount+1 -and $script:websiteAttempts -eq $attempts+1) "Ambiguous website POST duplicated the certificate: $case."
+        if ($case -eq 'Unreadable') {
+            Assert-Certificate ($CertificateMigrationResults[0].WebsiteStatus -eq 'Failed' -and $CertificateMigrationResults[0].ArchiveStatus -eq 'Imported' -and $CertificateMigrationResults[0].KeyStatus -eq 'Imported') 'Unreadable post-error website inventory prevented vault backup or claimed success.'
+            $script:partialRead=$false;$script:websiteFailRefresh=$false
+            . $job @websiteRun
+            Assert-Certificate ($script:sites.Count -eq $siteCount+1 -and $CertificateMigrationResults[0].SSLStatus -eq 'Imported') 'Website inventory recovery created another website.'
+        } else {
+            Assert-Certificate ($CertificateMigrationResults[0].WebsiteStatus -eq 'Imported' -and $CertificateMigrationResults[0].KeyLinked -and
+                $CertificateMigrationResults[0].SSLStatus -eq $(if ($case -eq 'Partial') {'Disabled'} else {'Imported'})) "Committed website was not reconciled: $case."
+        }
+    }
+    # Both empty responses and errors after a committed relation are verified.
+    $recovery.id='113';$recovery | Export-Csv -LiteralPath $csv -NoTypeInformation
+    $script:relationNoResponse=$true;$script:requestOptions.SkipPostRetry=$true
+    . $job @websiteRun
+    Assert-Certificate ($CertificateMigrationResults[0].KeyLinked -and $script:requestOptions.SkipPostRetry -and $script:requestOptions.ErrorMode -eq 'Throw') 'Empty website relation response failed verification or changed the caller policy.'
+    $checkpoint=Join-Path $websiteRecoveryRoot 'Certificates.json'
+    $saved=@(Get-Content -LiteralPath $checkpoint -Raw | ConvertFrom-Json -Depth 10)
+    foreach ($savedRow in $saved | Where-Object ITGID -eq 113) { $savedRow.KeyLinked=$false;$savedRow.KeyLinkedWebsiteID=0 }
+    $saved | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $checkpoint
+    $writes=$script:writes
+    . $job @websiteRun
+    Assert-Certificate ($script:writes -eq $writes -and $CertificateMigrationResults[0].KeyLinked) 'Website relation retry duplicated an already committed link.'
+    $recovery.id='114';$recovery | Export-Csv -LiteralPath $csv -NoTypeInformation
+    $script:relationCommitThenError=$true;$script:requestOptions.SkipPostRetry=$false
+    . $job @websiteRun
+    Assert-Certificate ($CertificateMigrationResults[0].KeyLinked -and -not $script:requestOptions.SkipPostRetry) 'Committed website relation error was not reconciled.'
 } finally {
     $resolvedTemp = [IO.Path]::GetFullPath($temp)
     if ($resolvedTemp.StartsWith([IO.Path]::GetFullPath([IO.Path]::GetTempPath()), [StringComparison]::OrdinalIgnoreCase) -and
