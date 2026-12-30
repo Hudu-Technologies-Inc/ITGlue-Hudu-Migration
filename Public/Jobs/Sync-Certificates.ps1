@@ -754,16 +754,22 @@ if ($PlanOnly) {
     Write-Host "Certificate plan: $($certificateWork.Count) ready; $(@($CertificateMigrationResults | Where-Object Status -eq Review).Count) need review. No Hudu requests made."
     return
 }
-# Let this job reconcile ambiguous creates before sending another POST. Keep
-# GET/PUT policies intact, and restore the caller's POST policy on every exit.
+# Let this job reconcile ambiguous creates before sending another POST. Reads
+# must throw on failure, even when a previous migration job selected Silent.
 $certificateRequestPolicy=$null
+$certificateRequestPolicyChanged=$false
 $certificateRequestOption=Get-Command Set-HuduRequestOption -ListImported -ErrorAction Ignore
 try {
 if ($certificateRequestOption) {
-    if (-not $certificateRequestOption.Parameters.ContainsKey('SkipPostRetry')) { throw 'Update HuduAPI to support SkipPostRetry before importing certificates.' }
+    foreach ($option in @('SkipPostRetry','SkipRetry','ErrorMode')) {
+        if (-not $certificateRequestOption.Parameters.ContainsKey($option)) { throw "Update HuduAPI to support $option before importing certificates." }
+    }
     $certificateRequestPolicy=& $certificateRequestOption
-    if ($null -eq (Get-HuduCompanyProperty $certificateRequestPolicy 'SkipPostRetry')) { throw 'Could not read the HuduAPI POST retry policy.' }
-    $null=& $certificateRequestOption -SkipPostRetry $true
+    foreach ($option in @('SkipPostRetry','SkipRetry','ErrorMode')) {
+        if ($null -eq (Get-HuduCompanyProperty $certificateRequestPolicy $option)) { throw "Could not read the HuduAPI $option policy." }
+    }
+    $certificateRequestPolicyChanged=$true
+    $null=& $certificateRequestOption -SkipPostRetry $true -SkipRetry $false -ErrorMode Throw
 }
 if ($CertificatesAsAssets) {
     $certificateState=@($certificateSaved | Where-Object { [string]$_.ITGID -notin @($CertificateMigrationResults.ITGID) -and -not ($_.Status -eq 'Review' -and [string]$_.ITGID -in $certificateSkippedIDs) }) + @($CertificateMigrationResults)
@@ -859,15 +865,17 @@ foreach ($certificateItem in $certificateWork) {
                 ))
             )) { continue }
 
+            $certificateDisabledChecksNote='<p>Uptime, DNS, WHOIS, and email checks disabled: this is a certificate/archive record, not a verified public service.</p>'
             $certificateNetworkDisabled=-not $certificateCandidateSite -or -not $certificateNativeSSL -or $certificatePlan.Internal -or $certificatePlan.Wildcard -or
-                $certificateAddress -like '*.authenticationkey.invalid' -or $DisableWebsiteMonitoring
+                $certificateAddress -like '*.authenticationkey.invalid' -or $DisableWebsiteMonitoring -or
+                ($certificateOwned -and ([string](Get-HuduCompanyProperty $certificateCandidateSite 'notes')).Contains($certificateDisabledChecksNote))
             $certificateTitle=[Net.WebUtility]::HtmlEncode($certificatePlan.Name)
             $certificateNotes="<p>ITGlue certificate $($certificatePlan.ITGID): $certificateTitle</p><p>$certificateMarker</p>"
             if ($certificateNativeSSL) { $certificateNotes += '<p>Certificate stored in the website manual SSL record.</p>' }
             elseif ($certificatePlan.CertificatePasswordID) { $certificateNotes += "<p>Certificate archive password ID: $($certificatePlan.CertificatePasswordID).</p>" }
             if ($certificatePlan.KeyID) { $certificateNotes += "<p>Private key password ID: $($certificatePlan.KeyID).</p>" }
             $certificateNotes += "<p>$([Net.WebUtility]::HtmlEncode($certificatePlan.Reason))</p>"
-            if ($certificateNetworkDisabled) { $certificateNotes += '<p>Uptime, DNS, WHOIS, and email checks disabled: this is a certificate/archive record, not a verified public service.</p>' }
+            if ($certificateNetworkDisabled) { $certificateNotes += $certificateDisabledChecksNote }
             else { $certificateNotes += '<p>Existing website network-monitoring settings retained.</p>' }
             if ($certificateAddress -like '*.authenticationkey.invalid') { $certificateNotes += '<p>Source-ID placeholder used because a usable unique service address was unavailable. The original signed subject was preserved.</p>' }
             if (-not $certificateNativeSSL) { $certificateNotes += '<p>Native SSL import unavailable or no certificate supplied. SSL tracking and automatic refresh disabled; originals retained in company passwords.</p>' }
@@ -959,7 +967,8 @@ foreach ($certificateItem in $certificateWork) {
 }
 Write-Host "Certificates: $(@($CertificateMigrationResults | Where-Object ArchiveStatus -eq Imported).Count) originals archived; $(@($CertificateMigrationResults | Where-Object SSLStatus -eq Imported).Count) native SSL records; $(@(Get-HuduCertificateManualActions -Results $CertificateMigrationResults).Count) need review. See Certificates.json." -ForegroundColor Cyan
 } finally {
-    if ($null -ne $certificateRequestPolicy -and $null -ne (Get-HuduCompanyProperty $certificateRequestPolicy 'SkipPostRetry')) {
-        $null=& $certificateRequestOption -SkipPostRetry ([bool]$certificateRequestPolicy.SkipPostRetry)
+    if ($certificateRequestPolicyChanged) {
+        $null=& $certificateRequestOption -SkipPostRetry ([bool]$certificateRequestPolicy.SkipPostRetry) `
+            -SkipRetry ([bool]$certificateRequestPolicy.SkipRetry) -ErrorMode $certificateRequestPolicy.ErrorMode
     }
 }
