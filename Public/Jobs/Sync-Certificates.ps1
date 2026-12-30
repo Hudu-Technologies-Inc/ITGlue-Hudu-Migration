@@ -787,7 +787,8 @@ foreach ($certificateItem in $certificateWork) {
                     $certificateFields=@{Notes=$(if ($certificateCurrentNotes) {"$certificateCurrentNotes`n$certificateNotes"} else {$certificateNotes})}
                     if ($certificateNetworkDisabled) { $certificateFields += @{DisableUptime=$true;DisableDNS='true';DisableWhois='true';EnableDMARC='false';EnableDKIM='false';EnableSPF='false'} }
                     $certificateFields['DisableSSL']=(-not $certificateNativeSSL -or $DisableWebsiteMonitoring).ToString().ToLowerInvariant()
-                    if (-not $certificateNativeSSL -or $DisableWebsiteMonitoring -or -not $certificateCandidateSite) {
+                    if (-not $certificateNativeSSL -or $DisableWebsiteMonitoring -or -not $certificateCandidateSite -or
+                        ($certificateOwned -and (Get-HuduCompanyProperty $certificateCandidateSite 'manual_ssl') -notin @($true,'true'))) {
                         $certificateFields['Paused']=(-not $certificateNativeSSL -or $DisableWebsiteMonitoring).ToString().ToLowerInvariant()
                     }
                     $certificateFields['ManualSSL']=$certificateNativeSSL
