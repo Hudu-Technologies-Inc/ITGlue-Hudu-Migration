@@ -2382,7 +2382,7 @@ if ($ResumeFound -eq $true -and (Test-Path "$MigrationLogs\Passwords.json")) {
                     if ($CreateStandalonePassword) {
 
                         $OtpManualLog = $null
-                        $validated_otp = "$($unmatchedPassword.ITGObject.attributes.otp_secret)".Trim().ToUpper()
+						$validated_otp = "$($unmatchedPassword.ITGObject.attributes.otp_secret)".ToUpperInvariant() -replace '\s+', '' -replace '=+$', ''
                         if ($validated_otp) {
                             $isValidBase32 = $validated_otp -match '^[A-Z2-7]+$'
                             $lengthOK = $validated_otp.Length -ge 16 -and $validated_otp.Length -le 10000
